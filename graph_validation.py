@@ -83,6 +83,12 @@ def validate_records(graph):
             if not isinstance(ref, dict):
                 raise ValueError("批注出处必须是对象")
             _check_text(ref, ("id", "doc_name"))
+        origin = node.get("excerpt_origin")
+        if origin is not None:
+            if not isinstance(origin, dict) or origin.get("kind") not in ("answer", "ocr", "canvas"):
+                raise ValueError("画布摘录必须标记来源类型")
+            if not isinstance(origin.get("node_id"), str) or not origin["node_id"].strip():
+                raise ValueError("画布摘录必须标记来源节点")
 
     for edge in graph["edges"]:
         _check_text(edge, ("source", "target", "kind"))
@@ -131,7 +137,16 @@ GENERATION_FIELDS = (
     "id", "kind", "title", "question", "excerpt", "content", "citation", "code",
     "language", "location", "registers", "disassembly", "stack", "notes",
     "source_anchor", "annotation_note", "annotation_ref", "ocrStatus", "ocrModel", "ocrSource",
+    "excerpt_origin",
 )
+
+
+def generation_inputs(node):
+    """Keep image presence for slice classification, without duplicating image bytes."""
+    inputs = {field: node[field] for field in GENERATION_FIELDS if field in node}
+    if node.get("kind") == "material":
+        inputs["hasImage"] = bool(node.get("imageUrl"))
+    return inputs
 
 
 def generation_context(graph, node_id):
@@ -152,9 +167,11 @@ def generation_context(graph, node_id):
         edge = next(parents, None)
         if edge is None:
             stack.pop()
-            fields = GENERATION_FIELDS if key == node_id else GENERATION_FIELDS + ("response", "status")
             node = nodes[key]
-            snapshot.append([{field: node[field] for field in fields if field in node}, incoming[key]])
+            inputs = generation_inputs(node)
+            if key != node_id:
+                inputs.update((field, node[field]) for field in ("response", "status") if field in node)
+            snapshot.append([inputs, incoming[key]])
         elif edge[0] not in visited:
             visited.add(edge[0])
             stack.append((edge[0], iter(incoming[edge[0]])))

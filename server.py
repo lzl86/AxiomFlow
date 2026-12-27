@@ -480,6 +480,9 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
         elif parsed.path in ("/api/ask", "/api/answer"):
             data = _json_object(post_data)
             node_id = data.get("nodeId")
+            revision = data.get("revision")
+            if "revision" in data and (not isinstance(revision, str) or not revision or not data.get("sessionId")):
+                raise SessionError("按版本更新需要同时指定课题 ID 和有效版本号。")
 
             def update_node(graph):
                 node = node_by_id(graph, node_id)
@@ -492,7 +495,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     node.update(status="done", response=answer)
                     node["generation"] = {"model": "Bridge", "timestamp": time.time_ns() // 1_000_000}
 
-            _, version = self.sessions.mutate(data.get("sessionId"), update_node,
+            _, version = self.sessions.mutate(data.get("sessionId"), update_node, revision=revision,
                                               completed=node_id if parsed.path == "/api/answer" else None)
             return self._json({"ok": True, "nodeId": node_id, **version})
 

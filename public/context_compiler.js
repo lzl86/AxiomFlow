@@ -66,6 +66,56 @@ function annotationQuote(node) {
   return `【批注原文 · ${node.citation || '未记录出处'}】\n${node.excerpt || '(未保存原文)'}\n${extra}`;
 }
 
+// Older selections from the inspector or an answer were saved with a reverse
+// link into the source node and a generated citation, but no provenance field.
+export function excerptOrigin(node) {
+  if (node.kind !== 'material') return null;
+  if (node.excerpt_origin) return node.excerpt_origin;
+  if (!node.id?.startsWith('n_mat_')) return null;
+  const legacy = /^提取自 #(.+?) \(/.exec(node.citation || '');
+  return legacy ? { kind: 'canvas', node_id: legacy[1] } : null;
+}
+
+export function excerptLabel(origin) {
+  if (origin.kind === 'answer') return '回答摘录';
+  if (origin.kind === 'ocr') return '转录摘录';
+  return '画布摘录';
+}
+
+// Overlapping neighborhoods often carry several identical pages. Only split
+// snapshots whose metadata agrees with every header produced by evidence.py.
+function readingBlocks(anchor) {
+  if (!anchor?.excerpt?.trim()) return [];
+  const pages = anchor.included_pages;
+  const blocks = anchor.excerpt.split(/\n\n(?=^=== 第 \d+ 页 ===$)/m);
+  return Array.isArray(pages) && pages.length === blocks.length &&
+    blocks.every((text, i) => text.startsWith(`=== 第 ${pages[i]} 页 ===\n`))
+    ? blocks : [anchor.excerpt];
+}
+
+function upstreamReadings(nodes, targetNode) {
+  const seen = new Set();
+  function uniqueBlocks(anchor) {
+    return readingBlocks(anchor).filter(text => {
+      const key = JSON.stringify([anchor.doc_name, text]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  // The server attaches the target's own snapshot exactly once.
+  uniqueBlocks(targetNode?.source_anchor);
+  const readings = [];
+  for (const node of nodes) {
+    const anchor = node.source_anchor;
+    const parts = uniqueBlocks(anchor);
+    if (!parts.length) continue;
+    const unit = anchor.lines_per_page ? `（每 ${anchor.lines_per_page} 行一页）` : '';
+    readings.push(`[上游研读 #${node.id} · ${anchor.doc_name || '未记录文献名'} · 目标页 ${anchor.target_page || '?'}${unit}]\n${parts.join('\n\n')}`);
+  }
+  return readings;
+}
+
 /**
  * 编译成最终输入模型的纯净 Context Prompt
  */
@@ -74,8 +124,21 @@ export function compilePrompt(partition) {
   const sections = [];
 
   // 1. 文献素材块 (Materials)
-  const passages = materials.filter(m => !isSlice(m));
-  const slices = materials.filter(m => isSlice(m) && sliceTranscription(m));
+  const passages = [], slices = [], selections = [];
+  const present = new Set([targetNode, ...chainTurns, ...references, ...materials, ...codes, ...probes].map(n => n?.id));
+  for (const m of materials) {
+    if (isSlice(m)) {
+      if (sliceTranscription(m)) slices.push(m);
+      continue;
+    }
+    const origin = excerptOrigin(m);
+    // Avoid feeding a response back into its own question or reintroducing
+    // a stale answer when the source is already present in this branch.
+    if (!origin) passages.push(m);
+    else if (!present.has(origin.node_id)) {
+      selections.push(`[${excerptLabel(origin)} · 来源节点 #${origin.node_id}]\n${m.excerpt ?? m.content ?? ''}`);
+    }
+  }
   if (passages.length > 0) {
     sections.push("### 【客观文献与证据素材 (Grounding Materials)】");
     passages.forEach((m, idx) => {
@@ -85,6 +148,15 @@ export function compilePrompt(partition) {
       sections.push(`[Evidence #${idx + 1}: ${label}${cite}]\n${m.excerpt ?? m.content ?? ''}${note}`);
     });
     sections.push("---");
+  }
+
+  const readings = upstreamReadings([...references, ...chainTurns], targetNode);
+  if (readings.length) {
+    sections.push('### 【上游研读原文】\n引用时注明文献和实际页码，区分原文、上游回答和个人推断。', ...readings, '---');
+  }
+
+  if (selections.length) {
+    sections.push('### 【画布摘录】\n以下内容可能来自模型回答或个人笔记，仅供参考，不能作为文献原文或独立证据。', ...selections, '---');
   }
 
   if (slices.length) {

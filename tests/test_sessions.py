@@ -83,6 +83,21 @@ class StoreTests(unittest.TestCase):
             self.store.delete("session_default")
         self.assertEqual(self.store.read(None)[0], "session_default")
 
+    def test_delete_protects_last_readable_session_even_when_inactive(self):
+        self.store.initialize()
+        other = self.store.create("可用")["activeId"]
+        broken = self.store.create("损坏")["activeId"]
+        (self.store.directory / (broken + ".json")).write_text("{", encoding="utf8")
+        self.assertEqual(self.store.delete("session_default")["activeId"], other)
+        (self.store.directory / (broken + ".json")).write_text('{"nodes":[],"edges":[]}', encoding="utf8")
+        self.store.switch(broken)
+        (self.store.directory / (broken + ".json")).unlink()
+        index_before = self.store.index.read_bytes()
+        with self.assertRaises(SessionError):
+            self.store.delete(other)
+        self.assertEqual(self.store.index.read_bytes(), index_before)
+        self.assertEqual(self.store.read(other)[0], other)
+
     def test_parallel_updates_apply_to_latest_graph(self):
         self.store.initialize()
 
@@ -93,6 +108,47 @@ class StoreTests(unittest.TestCase):
             list(executor.map(add, range(32)))
         self.assertEqual(len(self.store.read(None)[1]["nodes"]), 32)
         self.assertEqual(self.store.list_sessions()["sessions"][0]["nodeCount"], 32)
+
+    def test_simultaneous_versioned_answers_have_only_one_winner(self):
+        self.store.initialize()
+        sid = self.store.create("同一待办")["activeId"]
+        revision = self.store.version(sid)["revision"]
+        ready = threading.Barrier(2)
+
+        def answer(text):
+            ready.wait(timeout=5)
+            try:
+                self.store.mutate(sid, lambda g: g["nodes"][0].update(response=text),
+                                  revision=revision)
+                return text
+            except SessionError as error:
+                self.assertEqual(error.status, 409)
+
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            results = list(executor.map(answer, ["first", "second"]))
+        stored = self.store.read(sid)[1]["nodes"][0]["response"]
+        self.assertIn(stored, ["first", "second"])
+        self.assertCountEqual(results, [None, stored])
+
+    def test_pending_context_and_regeneration_with_a_stale_parent(self):
+        self.store.initialize()
+        sid = self.store.create("Example", {
+            "nodes": [
+                {"id": "a", "question": "before", "status": "done", "response": "old"},
+                {"id": "b", "status": "pending", "compiledContext": "before"},
+                {"id": "c", "status": "pending", "compiledContext": "independent"},
+            ],
+            "edges": [{"id": "ab", "source": "a", "target": "b"}],
+        })["activeId"]
+        _, result = self.store.mutate(sid, lambda g: g["nodes"][0].update(question="after"))
+        self.assertEqual(result["clearedContexts"], ["b"])
+        self.store.mutate(sid, lambda g: g["nodes"][1].update(status="done", response="fresh"), completed="b")
+        self.store.mutate(sid, lambda g: g["nodes"][0].update(x=400))
+        a, b, c = self.store.read(sid)[1]["nodes"]
+        self.assertEqual(a["status"], "stale")
+        self.assertEqual(b["status"], "done")
+        self.assertNotIn("compiledContext", b)
+        self.assertEqual(c["compiledContext"], "independent")
 
     def test_invalidated_answers_remain_readable_but_do_not_propagate(self):
         self.store.initialize()
@@ -251,15 +307,58 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/graph")[0]["nodes"][0]["question"], "local only")
         self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["question"], "")
 
-    def test_bridge_uses_server_on_custom_port(self):
+    def bridge(self, *args, success=True):
         bridge = Path(server.__file__).with_name("antigravity_bridge.py")
         url = f"http://127.0.0.1:{self.httpd.server_port}/api/probe/gdb-dump"
+        result = subprocess.run([sys.executable, str(bridge), "--url", url, *args],
+                                capture_output=True, encoding="utf8", timeout=10)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        return result.stdout if success else result.stderr
+
+    def test_bridge_uses_server_on_custom_port(self):
         self.request("/api/sessions/switch", {"sessionId": "session_default"})
         for args in (["--status"], ["--answer", "result", "--node", self.node],
                      ["--mock-csapp-eval", "--target", self.node]):
-            subprocess.run([sys.executable, str(bridge), "--url", url, "--session", self.sid, *args],
-                           check=True, capture_output=True, timeout=10)
+            self.bridge("--session", self.sid, *args)
         graph, _ = self.request(self.graph_url)
         self.assertEqual(graph["nodes"][0]["response"], "result")
         self.assertEqual(graph["edges"][0]["target"], self.node)
         self.assertEqual(self.request("/api/graph")[0]["nodes"], [])
+
+    def test_bridge_pending_targets_original_snapshot_after_restoring_a_copy(self):
+        self.request("/api/ask", {"nodeId": self.node, "sessionId": self.sid, "compiledContext": "context"})
+        pending = json.loads(self.bridge("--pending"))
+        self.assertEqual(pending["sessionId"], self.sid)
+        self.assertEqual(pending["compiledContext"], "context")
+        graph, tag = self.request(self.graph_url)
+        self.assertEqual(pending["revision"], tag.strip('"'))
+        graph["nodes"][0].update(status="done", response="copy only")
+        self.request("/api/sessions/new", {"title": "副本", "graph": graph})
+        command = ["--node", pending["id"], "--answer", "original only"]
+        self.assertIn("--session", self.bridge(*command, success=False))
+        self.assertIn("--revision", self.bridge(*command, "--session", self.sid, success=False))
+        args = [*command, "--session", pending["sessionId"], "--revision", pending["revision"]]
+        self.bridge(*args)
+        self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["response"], "original only")
+        self.assertEqual(self.request("/api/graph")[0]["nodes"][0]["response"], "copy only")
+        self.assertEqual(json.loads(self.bridge("--pending", "--session", self.sid)), {})
+        self.assertIn("未写入", self.bridge(*args, success=False))
+
+    def test_bridge_conflict_keeps_latest_answer_and_legacy_http_requests_work(self):
+        data = {"nodeId": self.node, "sessionId": self.sid}
+        self.request("/api/ask", data)
+        pending = json.loads(self.bridge("--pending", "--session", self.sid))
+        graph, tag = self.request(self.graph_url)
+        graph["nodes"][0]["question"] = "Changed after dispatch"
+        self.request(self.graph_url, graph, tag)
+        self.request("/api/answer", {**data, "response": "new"})
+        self.assertIn("未写入", self.bridge("--session", self.sid, "--revision", pending["revision"],
+                                         "--node", self.node, "--answer", "old", success=False))
+        self.assertIn("--revision", self.bridge("--session", self.sid, "--node", self.node,
+                                               "--answer", "old", success=False))
+        self.request("/api/ask", {**data, "revision": pending["revision"]}, status=409)
+        self.request("/api/answer", {**data, "revision": "", "response": "old"}, status=400)
+        self.request("/api/answer", {"nodeId": self.node, "revision": pending["revision"],
+                                    "response": "old"}, status=400)
+        node = self.request(self.graph_url)[0]["nodes"][0]
+        self.assertEqual((node["status"], node["response"]), ("done", "new"))

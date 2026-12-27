@@ -2,7 +2,7 @@
 
 from collections import defaultdict, deque
 
-from graph_validation import GENERATION_FIELDS
+from graph_validation import generation_inputs
 
 
 def inputs_by_node(graph):
@@ -12,7 +12,7 @@ def inputs_by_node(graph):
         incoming[edge.get("target")].append((edge.get("source"), edge.get("kind") or "solid"))
     return {
         node["id"]: (
-            (tuple(node.get(field) for field in GENERATION_FIELDS), incoming[node["id"]]),
+            (generation_inputs(node), incoming[node["id"]]),
             (node.get("response"), node.get("status")),
         )
         for node in graph["nodes"]
@@ -39,7 +39,10 @@ def invalidate_answers(before, graph, completed=None):
             invalid.add(key)
         if output != old_output:
             invalid.update(downstream[key])
-        if old_output[1] == "stale" and output[0] == old_output[0]:
+        # Do not repeatedly invalidate a fresh descendant that was generated
+        # while an unchanged stale ancestor was intentionally skipped.
+        if (old_output[1] == "stale" and output[0] == old_output[0]
+                and output[1] not in ("stale", "pending")):
             invalid.add(key)
 
     queue = deque(invalid)
@@ -50,10 +53,14 @@ def invalidate_answers(before, graph, completed=None):
                 queue.append(child)
 
     changed = []
+    cleared = []
     for node in graph["nodes"]:
         key = node["id"]
+        if (key in invalid or key == completed) and "compiledContext" in node:
+            del node["compiledContext"]
+            cleared.append(key)
         if (key in invalid and key != completed and node.get("response")
                 and node.get("status") not in ("pending", "stale")):
             node["status"] = "stale"
             changed.append(key)
-    return changed
+    return {"stale": changed, "clearedContexts": cleared}

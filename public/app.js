@@ -1,7 +1,7 @@
 import { PdfPages } from './pdf_pages.js';
 import { markdownQuote, renderMarkdownAnnotations } from './markdown_annotations.js';
 import { GraphSession, requestJson } from './workspace.js';
-import { partitionContext, compilePrompt } from './context_compiler.js';
+import { partitionContext, compilePrompt, excerptOrigin, excerptLabel } from './context_compiler.js';
 import { calculateSugiyamaLayout } from './sugiyama_layout.js';
 import { renderSafeMarkdown } from './markdown.js';
 import { editSlice, isManual, isSlice, materialText, setTranscription, sliceImage, sliceLabel, withoutImageData } from './ocr.js';
@@ -60,8 +60,14 @@ let unpluggingState = null; // 下游断线/拔除临时交互状态
 const graphHistory = [];
 const MAX_GRAPH_HISTORY = 30;
 
-function pushGraphHistory() {
-  graphHistory.push({ sessionId: currentSessionId, edges: structuredClone(graph.edges) });
+function pushGraphHistory(ids) {
+  // Only record touched edges. Later follow-ups and source cards append their
+  // own links, and undoing a manual edit must leave those links in place.
+  const before = new Map();
+  graph.edges.forEach((edge, index) => {
+    if (ids.has(edge.id)) before.set(index, structuredClone(edge));
+  });
+  graphHistory.push({ sessionId: currentSessionId, ids, before });
   if (graphHistory.length > MAX_GRAPH_HISTORY) graphHistory.shift();
 }
 
@@ -73,8 +79,13 @@ function undoGraph() {
     return;
   }
   try {
-    buildDag(graph.nodes, snapshot.edges);
-    graph.edges = snapshot.edges;
+    const retained = graph.edges.filter(edge => !snapshot.ids.has(edge.id));
+    let next = 0;
+    // Edge order determines the order of evidence in the generated prompt.
+    const edges = Array.from({ length: retained.length + snapshot.before.size },
+      (_, i) => snapshot.before.get(i) ?? retained[next++]);
+    buildDag(graph.nodes, edges);
+    graph.edges = edges;
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
@@ -304,17 +315,18 @@ async function recoverWorkspace(asCopy) {
   if (!asCopy && !confirm('放弃当前未保存的编辑并载入磁盘版本？建议先导出副本。')) return;
   switching = true;
   document.body.inert = true;
-  clearTimeout(saveTimer);
-  clearTimeout(breakpointSaveTimer);
-  clearTimeout(noteDebounceTimer);
   try {
+    if (!await finishPendingOcr()) return;
+    clearTimeout(saveTimer);
+    clearTimeout(breakpointSaveTimer);
+    clearTimeout(noteDebounceTimer);
     let target = currentSessionId;
     if (asCopy) {
       const title = (graph.project || '未命名课题') + '（恢复副本）';
       const data = await requestJson('/api/sessions/new', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, graph })
+        body: JSON.stringify({ title, graph: workspace.recoverySnapshot() })
       });
       target = data.activeId;
     } else {
@@ -361,7 +373,7 @@ function debouncedSave() {
 }
 
 window.addEventListener('beforeunload', event => {
-  if (workspace?.dirty) {
+  if (workspace?.dirty || ocrRequests.size) {
     event.preventDefault();
     event.returnValue = true;
   }
@@ -561,7 +573,9 @@ function createNodeElement(node, incomingCount) {
   const inPortClass = incomingCount > 0 ? 'port in has-incoming' : 'port in';
 
   const anchor = node.source_anchor || node.annotation_ref || node.ocrSource;
+  const origin = excerptOrigin(node);
   if (isSlice(node)) kindNames.material = '图表切片';
+  else if (origin) kindNames.material = excerptLabel(origin);
   const anchorBadgeHtml = anchor?.doc_name
     ? '<button type="button" class="node-source-anchor-badge"></button>' : '';
 
@@ -615,7 +629,7 @@ function createNodeElement(node, incomingCount) {
       }
     </div>
     <div class="node-footer">
-      <span>${node.kind === 'material' ? (isSlice(node) ? '请对照原图核验' : '客观事实锚点') : (node.kind === 'source_code' ? '源码公理锚点' : (node.kind === 'hardware_probe' ? '硬件物理快照' : (node.kind === 'tracer' ? '可探索微观沙盒' : '模型思考单元')))}</span>
+      <span>${node.kind === 'material' ? (isSlice(node) ? '请对照原图核验' : origin ? '仅供参考，请核对原文' : '客观事实锚点') : (node.kind === 'source_code' ? '源码公理锚点' : (node.kind === 'hardware_probe' ? '硬件物理快照' : (node.kind === 'tracer' ? '可探索微观沙盒' : '模型思考单元')))}</span>
       <div style="font-size: 10.5px; color: #64748b;">双击全屏</div>
       <div class="node-resize-handle" title="拖拽调整卡片宽度"></div>
     </div>
@@ -802,7 +816,6 @@ function renderEdges() {
       const tNode = graph.nodes.find(n => n.id === edge.target);
       const sTitle = sNode ? (sNode.title || sNode.id) : edge.source;
       const tTitle = tNode ? (tNode.title || tNode.id) : edge.target;
-      pushGraphHistory();
       deleteEdge(edge.id);
       showToastNotification(`已剪断依赖：<strong>${escapeHtml(sTitle)}</strong> ➔ <strong>${escapeHtml(tTitle)}</strong>`, () => {
         undoGraph();
@@ -974,7 +987,7 @@ function applyConnection(edge, previous = null) {
     showDagError(error);
     return;
   }
-  pushGraphHistory();
+  pushGraphHistory(new Set([edge.id]));
   graph.edges = next;
   saveGraph();
   renderEdges();
@@ -998,7 +1011,7 @@ function showDagError(error, container = null) {
   button.className = 'btn';
   button.textContent = `剪断连线：${title(edge.source)} → ${title(edge.target)}`;
   button.onclick = () => {
-    if (graph.edges.includes(edge)) deleteEdge(edge.id);
+    if (graph.edges.includes(edge)) deleteEdges(new Set([edge.id]), false);
   };
   container.appendChild(button);
 }
@@ -1076,6 +1089,10 @@ function updateContextInspector(preserveEditor = false) {
     return;
   }
   const compiled = compilePrompt(partition);
+  const origin = excerptOrigin(node);
+  const excerptTitle = origin
+    ? `${excerptLabel(origin)} · 来源 #${escapeHtml(origin.node_id)}，仅供参考`
+    : '文献证据正文';
 
   renderInspector(container, `
     <!-- 节点即时输入/编辑区 -->
@@ -1092,12 +1109,12 @@ function updateContextInspector(preserveEditor = false) {
 
       ${node.kind === 'material' ? `
         <div style="margin-bottom: 10px;">
-          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">${isSlice(node) ? '切片转录与解读（请对照截图核验）' : '文献证据正文'}</label>
-          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="${isSlice(node) ? '可手动输入转录，重试不会覆盖手工编辑' : '在此输入文献证据片段...'}">${escapeHtml(materialText(node))}</textarea>
+          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">${isSlice(node) ? '切片转录与解读（请对照截图核验）' : excerptTitle}</label>
+          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="${isSlice(node) ? '可手动输入转录，重试不会覆盖手工编辑' : '在此输入摘录内容'}">${escapeHtml(materialText(node))}</textarea>
           ${isSlice(node) ? '<div id="ocr-draft"></div>' : ''}
         </div>
         <div>
-          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">文献出处标签：</label>
+          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">${origin ? '摘录来源' : '文献出处标签'}：</label>
           <input id="node-edit-citation" type="text" class="inquiry-textarea" style="height: 32px; font-size: 12px;" value="${escapeHtml(node.citation || '')}" placeholder="如: Liu et al., 2023, p.4">
         </div>
       ` : node.kind === 'source_code' ? `
@@ -1158,7 +1175,7 @@ function updateContextInspector(preserveEditor = false) {
     <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 14px;">
       <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 8px; padding: 6px 4px; text-align: center;">
         <div style="font-size: 16px; font-weight: 700; color: #34d399;">${partition.materials.length}</div>
-        <div style="font-size: 10px; color: #a7f3d0;">文献素材</div>
+        <div style="font-size: 10px; color: #a7f3d0;">上游素材</div>
       </div>
       <div style="background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.25); border-radius: 8px; padding: 6px 4px; text-align: center;">
         <div style="font-size: 16px; font-weight: 700; color: #67e8f9;">${(partition.codes ? partition.codes.length : 0) + (partition.probes ? partition.probes.length : 0)}</div>
@@ -1361,6 +1378,9 @@ function updateContextInspector(preserveEditor = false) {
     citationInput.oninput = (e) => {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
+        // Retain inferred legacy provenance when the generated citation changes.
+        const previousOrigin = excerptOrigin(liveNode);
+        if (previousOrigin) liveNode.excerpt_origin = previousOrigin;
         liveNode.citation = e.target.value;
         const chip = nodeElements.get(node.id)?.querySelector('.citation-chip');
         if (chip) chip.innerText = `出处: ${liveNode.citation}`;
@@ -3900,6 +3920,21 @@ function setupPdfSnipper() {
 
 const ocrRequests = new Map();
 
+function cancelOcr(nodeId) {
+  ocrRequests.get(nodeId)?.controller.abort();
+  ocrRequests.delete(nodeId);
+}
+
+// Unlike /api/generate, OCR returns text to this browser for a versioned save.
+// Keep the current graph active until those writes are acknowledged.
+async function finishPendingOcr() {
+  if (!ocrRequests.size) return true;
+  if (!confirm(`还有 ${ocrRequests.size} 张截图正在识别。确定后将等待识别结果保存再切换课题，取消可继续编辑。`)) return false;
+  showToastNotification('正在等待截图识别与保存…');
+  const results = await Promise.all(Array.from(ocrRequests.values(), request => request.done));
+  return results.every(Boolean);
+}
+
 function renderSlice(node, fullscreen = false) {
   const image = sliceImage(node);
   const active = ocrRequests.get(node.id)?.session === workspace;
@@ -3928,7 +3963,7 @@ function renderOcrDraft(node) {
     const live = graph.nodes.find(n => n.id === node.id);
     if (!live || live.ocrDraft !== draft) return;
     if (!confirm('确定用这份视觉模型输出替换手工编辑的转录吗？')) return;
-    ocrRequests.delete(node.id);
+    cancelOcr(node.id);
     setTranscription(live, draft, live.ocrDraftModel || '');
     saveGraph();
     renderNodes();
@@ -3943,17 +3978,27 @@ window.retryOcrFormula = (nodeId, event) => {
   return transcribeFormula(node);
 };
 
-async function transcribeFormula(node) {
-  const imageUrl = sliceImage(node);
-  const citation = node.citation || node.title;
-  const request = { session: workspace };
+function transcribeFormula(node) {
+  if (switching) return;
+  cancelOcr(node.id);
+  const request = {
+    session: workspace, controller: new AbortController(),
+    text: materialText(node), status: node.ocrStatus, model: node.ocrModel, draft: node.ocrDraft
+  };
   ocrRequests.set(node.id, request);
+  request.done = runOcr(request, node.id, sliceImage(node), node.citation || node.title);
+  return request.done;
+}
+
+async function runOcr(request, nodeId, imageUrl, citation) {
   renderNodes();
   updateStatus('正在请求视觉模型识别截图…');
   let data;
+  const timeout = setTimeout(() => request.controller.abort(), 75000);
   try {
     const res = await fetch('/api/ocr-formula', {
       method: 'POST',
+      signal: request.controller.signal,
       headers: modelHeaders(),
       body: JSON.stringify({ imageUrl, citation })
     });
@@ -3964,14 +4009,25 @@ async function transcribeFormula(node) {
   } catch (error) {
     data = { ok: false, error_type: 'network_error', error: error.message,
       api_base: currentConfig.api_base, model: currentConfig.vision_model || currentConfig.model };
+  } finally {
+    clearTimeout(timeout);
   }
   // Requests can complete out of order or after switching sessions. Only the
   // latest result for this exact image can be used, and edits remain primary.
-  if (ocrRequests.get(node.id) !== request) return;
-  ocrRequests.delete(node.id);
+  if (ocrRequests.get(nodeId) !== request) return;
+  ocrRequests.delete(nodeId);
   if (workspace !== request.session) return;
-  const target = graph.nodes.find(n => n.id === node.id);
+  const target = graph.nodes.find(n => n.id === nodeId);
   if (!target || !isSlice(target) || sliceImage(target) !== imageUrl) return;
+  // Another tab may have finished a newer transcription while the request ran.
+  const updated = target.ocrStatus !== request.status || target.ocrModel !== request.model ||
+    materialText(target) !== request.text;
+  const newerDraft = target.ocrDraft !== request.draft && target.ocrDraft !== request.text;
+  if ((!isManual(target) && updated) || newerDraft) {
+    renderNodes();
+    showToastNotification('已保留其他窗口更新的转录。');
+    return true;
+  }
   target.imageUrl = imageUrl;
   if (data.ok) {
     const text = withoutImageData(data.analysis).trim();
@@ -3989,16 +4045,17 @@ async function transcribeFormula(node) {
     updateStatus('识别未完成，已保留截图及原有内容。');
     showEngineDiagnosticModal(data);
   }
-  saveGraph();
+  const saved = saveGraph();
   renderNodes();
   requestAnimationFrame(() => renderEdges());
   const editor = document.getElementById('node-edit-excerpt');
-  if (editor && selectedNodeId === node.id && document.activeElement?.closest('#inspector-content textarea, #inspector-content input')) {
+  if (editor && selectedNodeId === nodeId && document.activeElement?.closest('#inspector-content textarea, #inspector-content input')) {
     if (isManual(target)) renderOcrDraft(target);
     else editor.value = materialText(target);
-  } else if (selectedNodeId === node.id || !document.activeElement?.closest('#inspector-content')) {
+  } else if (selectedNodeId === nodeId || !document.activeElement?.closest('#inspector-content')) {
     updateContextInspector();
   }
+  return await saved && data.ok;
 }
 
 async function loadSessionsListOnly() {
@@ -4108,9 +4165,12 @@ function closeSidebar() {
 
 async function sessionAction(action, payload) {
   if (switching || !workspace) return;
+  const moving = action === 'switch' || action === 'new' ||
+    (action === 'delete' && payload.sessionId === currentSessionId);
   switching = true;
   document.body.inert = true;
   try {
+    if (moving && !await finishPendingOcr()) return;
     if (breakpointSaveTimer) rememberReadingPosition();
     if (!await saveGraph(false)) return;
     const result = await requestJson(`/api/sessions/${action}`, {
@@ -4118,8 +4178,6 @@ async function sessionAction(action, payload) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    const moving = action === 'switch' || action === 'new' ||
-      (action === 'delete' && payload.sessionId === currentSessionId);
     if (moving) {
       const next = await GraphSession.open(result.activeId, acceptWorkspaceUpdate);
       if (workspace.dirty && !await saveGraph(false)) return;
@@ -4153,7 +4211,7 @@ async function switchSession(sessionId) {
 
 function downloadSession() {
   if (!workspace || switching) return;
-  const file = new Blob([JSON.stringify(graph)], { type: 'application/json' });
+  const file = new Blob([JSON.stringify(workspace.recoverySnapshot())], { type: 'application/json' });
   const link = document.createElement('a');
   link.download = `${currentSessionId}-backup.json`;
   link.href = URL.createObjectURL(file);
@@ -4331,7 +4389,6 @@ function setupEventListeners() {
             const sourceId = dropPortOut ? dropPortOut.dataset.node : dropNode.dataset.id;
             const targetEdge = state.incoming.find(ed => ed.source === sourceId);
             if (targetEdge) {
-              pushGraphHistory();
               const sNode = graph.nodes.find(n => n.id === targetEdge.source);
               const sTitle = sNode ? (sNode.title || sNode.id) : targetEdge.source;
               deleteEdge(targetEdge.id);
@@ -4342,7 +4399,6 @@ function setupEventListeners() {
 
           // 3. 甩到空白画布处松手：直接拔断！
           if (state.pulledEdge) {
-            pushGraphHistory();
             const sNode = graph.nodes.find(n => n.id === state.pulledEdge.source);
             const sTitle = sNode ? (sNode.title || sNode.id) : state.pulledEdge.source;
             deleteEdge(state.pulledEdge.id);
@@ -4364,7 +4420,6 @@ function setupEventListeners() {
               }
             }
             if (closestEdge) {
-              pushGraphHistory();
               const sNode = graph.nodes.find(n => n.id === closestEdge.source);
               const sTitle = sNode ? (sNode.title || sNode.id) : closestEdge.source;
               deleteEdge(closestEdge.id);
@@ -5501,7 +5556,6 @@ function showPortInPopover(targetId, clientX, clientY) {
         const ed = (graph.edges || []).find(x => x.id === edgeId);
         const sNode = ed ? graph.nodes.find(n => n.id === ed.source) : null;
         const sTitle = sNode ? (sNode.title || sNode.id) : '上游';
-        pushGraphHistory();
         deleteEdge(edgeId);
         closePortPopover();
         showToastNotification(`已剪断与【${escapeHtml(sTitle)}】的依赖连线`, () => undoGraph());
@@ -5513,7 +5567,6 @@ function showPortInPopover(targetId, clientX, clientY) {
   if (btnCutAll) {
     btnCutAll.addEventListener('click', (e) => {
       e.stopPropagation();
-      pushGraphHistory();
       const edgesToDelete = incoming.map(ed => ed.id);
       deleteEdges(new Set(edgesToDelete));
       closePortPopover();
@@ -5606,6 +5659,8 @@ function initSelectionToolbar() {
 
   let currentSelectionText = '';
   let currentSelectionNodeId = null;
+  let selectionOrigin = null;
+  let selectionWorkspace = null;
 
   function handleSelection() {
     const selection = window.getSelection();
@@ -5643,6 +5698,13 @@ function initSelectionToolbar() {
     }
 
     currentSelectionText = text;
+    selectionWorkspace = workspace;
+    const source = graph.nodes.find(n => n.id === currentSelectionNodeId);
+    const type = containerEl.closest('[data-model-answer]') ? 'answer'
+      : source && isSlice(source) ? 'ocr' : 'canvas';
+    selectionOrigin = source && (excerptOrigin(source) || { kind: type, node_id: source.id });
+    btnMaterial.disabled = !selectionOrigin;
+    if (selectionOrigin) btnMaterial.title = `存为独立的${excerptLabel(selectionOrigin)}，不会连回来源节点（快捷键 E）`;
 
     try {
       const range = selection.getRangeAt(0);
@@ -5710,35 +5772,37 @@ function initSelectionToolbar() {
     }
   };
 
-  // 存为文献实证节点
+  // New excerpts remain independent until the user connects them.
   btnMaterial.onclick = (e) => {
     e.stopPropagation();
     toolbar.style.display = 'none';
-    const sourceNode = graph.nodes.find(n => n.id === currentSelectionNodeId) || graph.nodes.find(n => n.id === selectedNodeId);
+    if (!selectionOrigin || selectionWorkspace !== workspace) return;
+    const sourceNode = graph.nodes.find(n => n.id === currentSelectionNodeId);
+    if (!sourceNode) return;
     
     const newId = `n_mat_${Date.now()}`;
-    const posX = sourceNode ? sourceNode.x + 400 : 200;
-    const posY = sourceNode ? sourceNode.y + 60 : 200;
+    const posX = (sourceNode.x ?? 100) + 400;
+    const posY = (sourceNode.y ?? 100) + 60;
 
     const newMat = {
       id: newId,
       kind: 'material',
       title: currentSelectionText.slice(0, 14) + (currentSelectionText.length > 14 ? '...' : ''),
       excerpt: currentSelectionText,
-      citation: sourceNode ? `提取自 #${sourceNode.id} (${sourceNode.title || ''})` : '用户摘录实证',
+      excerpt_origin: selectionOrigin,
+      citation: `${excerptLabel(selectionOrigin)} · #${selectionOrigin.node_id}`,
       x: posX,
       y: posY
     };
 
-    if (!appendGraphNode(newMat, sourceNode && {
-      id: `e_${newId}_${sourceNode.id}`, source: newId, target: sourceNode.id, kind: 'dashed'
-    })) return;
+    if (!appendGraphNode(newMat)) return;
+    if (document.getElementById('card-modal').open) closeCardModal();
 
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
     selectNode(newId);
-    updateStatus(`已将划选文本存为新文献实证 #${newId}`);
+    updateStatus(`已保存独立的${excerptLabel(selectionOrigin)}，连接到其他问题后可作参考。`);
   };
 
   // 点击空白或滚动时隐藏
@@ -5787,8 +5851,9 @@ function openCardFullscreen(node) {
   };
 
   const badgeEl = document.getElementById('modal-card-badge');
+  const origin = excerptOrigin(node);
   badgeEl.className = `node-badge badge-${node.kind}`;
-  badgeEl.innerText = isSlice(node) ? '图表切片' : (kindNames[node.kind] || node.kind);
+  badgeEl.innerText = isSlice(node) ? '图表切片' : origin ? excerptLabel(origin) : (kindNames[node.kind] || node.kind);
 
   document.getElementById('modal-card-title').innerText = node.title || '学术节点详情';
   document.getElementById('modal-card-id').innerText = `#${node.id}`;
@@ -5800,7 +5865,8 @@ function openCardFullscreen(node) {
       <blockquote style="font-size: 15px; line-height: 1.8; color: #a7f3d0; border-left: 4px solid #34d399; padding-left: 14px; background: rgba(16, 185, 129, 0.08); border-radius: 0 8px 8px 0;">
         ${renderMarkdown(materialText(node))}
       </blockquote>
-      ${node.citation ? `<div class="citation-chip" style="margin-top: 16px; font-size: 12.5px; padding: 4px 12px;">证据出处: ${escapeHtml(node.citation)}</div>` : ''}
+      ${origin ? `<p>摘自节点 #${escapeHtml(origin.node_id)}，仅供参考，请对照原文核验。</p>` : ''}
+      ${node.citation ? `<div class="citation-chip" style="margin-top: 16px; font-size: 12.5px; padding: 4px 12px;">出处: ${escapeHtml(node.citation)}</div>` : ''}
     `;
   } else if (node.kind === 'source_code') {
     bodyEl.innerHTML = `
@@ -5852,7 +5918,7 @@ function openCardFullscreen(node) {
         <span>大模型严密推演与学术论证 (Response)</span>
         ${node.status === 'done' ? '<span style="color: #34d399;">● 推演已完成</span>' : '<span style="color: #f59e0b;">● 待生成</span>'}
       </div>
-      <div class="markdown-body" style="font-size: 13.5px; line-height: 1.75;">
+      <div class="markdown-body" data-model-answer style="font-size: 13.5px; line-height: 1.75;">
         ${answerHistory(node)}
         ${node.response ? renderMarkdown(node.response) : '<p style="color: #64748b; font-style: italic;">(该节点暂未生成解答，可在右侧审查器中生成回答)</p>'}
       </div>
@@ -5876,6 +5942,7 @@ function openCardFullscreen(node) {
   document.getElementById('modal-btn-copy').onclick = async () => {
     const code = node.kind === 'source_code' ? sourceText(node) : node.code;
     const fullText = `# ${node.title || node.id}\n\n` +
+      (origin ? `${excerptLabel(origin)} · 来源 #${origin.node_id}，仅供参考\n\n` : '') +
       (node.question ? `**课题问题**: ${node.question}\n\n` : '') +
       (isSlice(node) ? `${sliceLabel(node)}\n\n${materialText(node)}\n\n出处: ${node.citation || ''}\n\n` :
         node.excerpt ? `> ${node.excerpt}\n\n出处: ${node.citation || ''}\n\n` : '') +
@@ -5989,6 +6056,7 @@ function updateZoomIndicator() {
 
 function deleteNode(id) {
   if (confirm(`确定删除节点 #${id} 吗？`)) {
+    cancelOcr(id);
     graphHistory.length = 0;
     graph.nodes = graph.nodes.filter(n => n.id !== id);
     graph.edges = graph.edges.filter(e => e.source !== id && e.target !== id);
@@ -6006,7 +6074,8 @@ function deleteEdge(id) {
   deleteEdges(new Set([id]));
 }
 
-function deleteEdges(ids) {
+function deleteEdges(ids, recordHistory = true) {
+  if (recordHistory) pushGraphHistory(ids);
   graph.edges = graph.edges.filter(e => !ids.has(e.id));
   saveGraph();
   renderEdges();

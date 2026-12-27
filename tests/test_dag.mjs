@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildDag, DagError, focusedNodeIds, generationContext, planConnection } from '../public/dag.js';
+import { buildDag, DagError, focusedNodeIds, generationContext, generationInputs, planConnection } from '../public/dag.js';
 import { walkUpAncestors, partitionContext, compilePrompt } from '../public/context_compiler.js';
 import { calculateSugiyamaLayout } from '../public/sugiyama_layout.js';
 
@@ -60,6 +60,70 @@ test('annotation excerpts, citations and personal notes stay distinct across fol
   const material = { ...source, kind: 'material', annotation_ref: { id: 'ann_1' } };
   const linked = partitionContext(target.id, [material, target], [edge(source.id, target.id)]);
   assert.match(compilePrompt(linked).fullText, /Selected sentence\n个人笔记（非原文）：Initial note/);
+});
+
+test('upstream neighborhood evidence survives both kinds of link and overlapping pages appear once', () => {
+  const source = (...pages) => ({
+    doc_name: 'paper.pdf', target_page: pages[0], included_pages: pages,
+    excerpt: pages.map(n => `=== 第 ${n} 页 ===\nFACT_${n}`).join('\n\n')
+  });
+  const nodes = [
+    node('a', { source_anchor: source(1, 2), response: 'old answer', status: 'stale' }),
+    node('b', { source_anchor: source(2, 3, 4) }),
+    node('other', { source_anchor: source(5) }),
+    node('target', { source_anchor: source(4) })
+  ];
+  const prompt = () => compilePrompt(partitionContext('target', nodes, [
+    edge('a', 'target'), edge('b', 'target', 'ref', 'dashed')
+  ])).fullText;
+  const text = prompt();
+  assert.match(text, /paper\.pdf/);
+  for (const fact of ['FACT_1', 'FACT_2', 'FACT_3']) {
+    assert.equal(text.split(fact).length, 2);
+  }
+  // The server appends the current target's own excerpt.
+  assert.doesNotMatch(text, /FACT_4|FACT_5|old answer/);
+  nodes[0].source_anchor.excerpt = 'LEGACY_SNAPSHOT';
+  nodes[1].source_anchor.excerpt = 'LEGACY_SNAPSHOT';
+  assert.equal(prompt().split('LEGACY_SNAPSHOT').length, 2);
+});
+
+test('answer selections cannot become primary evidence or feed back into the original question', () => {
+  const answer = node('p', { status: 'stale', response: 'OLD_CLAIM' });
+  for (const fields of [
+    { excerpt_origin: { kind: 'answer', node_id: 'p' } },
+    { citation: '提取自 #p (Question)' }
+  ]) {
+    const material = node('n_mat_1', { kind: 'material', excerpt: answer.response, ...fields });
+    const nodes = [material, answer, node('next')];
+    const linked = [edge(material.id, 'p', 'reverse', 'dashed'), edge('p', 'next')];
+    for (const id of ['p', 'next']) {
+      assert.doesNotMatch(compilePrompt(partitionContext(id, nodes, linked)).fullText, /OLD_CLAIM/);
+    }
+    const independent = compilePrompt(partitionContext('next', nodes, [edge(material.id, 'next')])).fullText;
+    assert.match(independent, /画布摘录/);
+    assert.match(independent, /来源节点 #p/);
+    assert.match(independent, /OLD_CLAIM/);
+    assert.doesNotMatch(independent, /客观文献|Evidence #/);
+  }
+});
+
+test('image presence and excerpt provenance affect generation snapshots without embedding image bytes', () => {
+  const material = node('m', { kind: 'material', excerpt: 'SAMPLE' });
+  const graph = { nodes: [material, node('q')], edges: [edge('m', 'q')] };
+  const snapshot = () => generationContext(graph, 'q');
+  const prompt = () => compilePrompt(partitionContext('q', graph.nodes, graph.edges)).fullText;
+  const before = snapshot();
+  assert.match(prompt(), /SAMPLE/);
+  material.imageUrl = 'data:image/png;base64,YQ==';
+  assert.notEqual(snapshot(), before);
+  assert.equal(generationInputs(material).hasImage, true);
+  assert.doesNotMatch(snapshot(), /data:image|YQ==/);
+  assert.doesNotMatch(prompt(), /SAMPLE/);
+  delete material.imageUrl;
+  material.excerpt_origin = { kind: 'ocr', node_id: 'old' };
+  assert.notEqual(snapshot(), before);
+  assert.match(prompt(), /转录摘录/);
 });
 
 test('new connections and rewires validate the proposed graph before editing', () => {

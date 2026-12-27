@@ -149,6 +149,32 @@ class BrowserDagTests(unittest.TestCase):
     def edges(self):
         return [(e["source"], e["target"]) for e in self.store.read(None)[1]["edges"]]
 
+    def test_undo_preserves_new_followup_and_restores_evidence_order(self):
+        self.open_graph()
+        page = self.page
+        with page.expect_response(saved):
+            drag(page, '.port.out[data-node="a"]', '.port.in[data-node="c"]')
+        page.locator('.port.in[data-node="c"]').click()
+        with page.expect_response(saved):
+            page.locator("#btn-popover-cut-all").click()
+        self.assertEqual(self.edges(), [("a", "b")])
+
+        page.locator('.node[data-id="b"] .node-title').click()
+        page.locator("#btn-open-inquiry").click()
+        page.locator("#inquiry-question-input").fill("Keep my follow-up")
+        page.locator("#inquiry-auto-ask").uncheck()
+        with page.expect_response(saved):
+            page.locator("#btn-submit-inquiry").click()
+        followup = self.store.read(None)[1]["nodes"][-1]["id"]
+        self.assertEqual(self.edges(), [("a", "b"), ("b", followup)])
+        with page.expect_response(saved):
+            page.keyboard.press("Control+z")
+        self.assertEqual(self.edges(), [("a", "b"), ("b", "c"), ("a", "c"), ("b", followup)])
+        with page.expect_response(saved):
+            page.keyboard.press("Control+z")
+        self.assertEqual(self.edges(), [("a", "b"), ("b", "c"), ("b", followup)])
+        self.assertFalse(self.errors, self.errors)
+
     def test_connect_rewire_cut_undo_and_layout(self):
         self.open_graph()
         page = self.page

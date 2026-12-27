@@ -1,6 +1,6 @@
 // A graph snapshot and its ETag always travel together. Never reuse an ETag
 // across sessions, even when the server's default session changes in another tab.
-import { buildDag, generationContext } from './dag.js';
+import { buildDag, generationContext, generationInputs } from './dag.js';
 
 export async function requestJson(url, options) {
   const response = await fetch(url, options);
@@ -94,6 +94,47 @@ async function snapshot(id) {
   return { graph, tag };
 }
 
+// Copies and downloads bypass the server's normal save path. Mirror
+// answer_history.invalidate_answers without modifying the user's working copy.
+function recoveryGraph(base, graph) {
+  const inputs = snapshot => {
+    const incoming = new Map(snapshot.nodes.map(n => [n.id, []]));
+    for (const edge of snapshot.edges) {
+      incoming.get(edge.target)?.push([edge.source, edge.kind || 'solid']);
+    }
+    return new Map(snapshot.nodes.map(node => [node.id, {
+      prompt: [generationInputs(node), incoming.get(node.id)],
+      response: node.response, status: node.status
+    }]));
+  };
+  const before = inputs(base);
+  const after = inputs(graph);
+  const children = new Map(graph.nodes.map(node => [node.id, []]));
+  for (const edge of graph.edges) children.get(edge.source)?.push(edge.target);
+  const stale = new Set();
+  for (const [id, node] of after) {
+    const previous = before.get(id);
+    if (!previous) continue;
+    if (!same(node.prompt, previous.prompt) ||
+        (previous.status === 'stale' && previous.response === node.response &&
+          !['stale', 'pending'].includes(node.status))) stale.add(id);
+    if (previous.response !== node.response || previous.status !== node.status) {
+      for (const child of children.get(id)) stale.add(child);
+    }
+  }
+  // Set iteration also visits new descendants, even in a legacy graph with cycles.
+  for (const id of stale) {
+    for (const child of children.get(id) || []) stale.add(child);
+  }
+  return { ...graph, nodes: graph.nodes.map(node => {
+    if (!stale.has(node.id)) return node;
+    const copy = { ...node };
+    delete copy.compiledContext;
+    if (copy.response && copy.status !== 'pending') copy.status = 'stale';
+    return copy;
+  }) };
+}
+
 export class GraphSession {
   static async open(id, onUpdate) {
     return new GraphSession(id, await snapshot(id), onUpdate);
@@ -107,6 +148,10 @@ export class GraphSession {
     this.onUpdate = onUpdate;
     this.dirty = false;
     this.pending = null;
+  }
+
+  recoverySnapshot() {
+    return recoveryGraph(this.base, this.graph);
   }
 
   async refresh(canUpdate = () => true) {
@@ -149,10 +194,12 @@ export class GraphSession {
       this.base = JSON.parse(body);
       this.tag = tag;
       this.dirty = body !== JSON.stringify(this.graph);
-      if (data.stale?.length) {
+      if (data.stale?.length || data.clearedContexts?.length) {
         const stale = new Set(data.stale);
+        const cleared = new Set(data.clearedContexts);
         for (const graph of [this.base, this.graph]) {
           for (const node of graph.nodes) {
+            if (cleared.has(node.id)) delete node.compiledContext;
             if (stale.has(node.id) && node.status !== 'pending') node.status = 'stale';
           }
         }

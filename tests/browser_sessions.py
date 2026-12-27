@@ -213,6 +213,27 @@ class SessionBrowserTests(unittest.TestCase):
             title.press_sequentially(" + local")
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["title"], "Remote title + local")
 
+    def test_conflict_copy_and_download_mark_dependent_answers_stale(self):
+        self.store.mutate(self.a, lambda graph: graph["nodes"][1].update(response="old", status="done"))
+        self.page.reload()
+        self.ready("A")
+        field = self.inspect()
+        field.focus()
+        self.store.mutate(self.a, lambda graph: graph["nodes"][0].update(question="remote"))
+        field.fill("local")
+        banner = self.page.locator("#save-error")
+        with self.page.expect_download() as event:
+            banner.get_by_role("button", name="导出副本").click()
+        copy = json.loads(event.value.path().read_text(encoding="utf8"))
+        self.assertEqual(copy["nodes"][1]["status"], "stale")
+        banner.get_by_role("button", name="另存为新课题").click()
+        self.ready("A（恢复副本）")
+        saved_copy = self.store.read(None)[1]
+        self.assertEqual(saved_copy["nodes"][1]["status"], "stale")
+        self.assertEqual(saved_copy["nodes"][1]["response"], "old")
+        self.assertEqual(saved_copy["nodes"][0]["question"], "local")
+        self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "remote")
+
     def test_remote_edit_produces_recoverable_conflict(self):
         field = self.inspect()
         field.focus()

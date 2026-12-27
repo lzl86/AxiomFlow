@@ -250,16 +250,17 @@ class SessionStore:
             if len(idx["sessions"]) <= 1:
                 raise SessionError("至少需要保留一个研究课题。")
             idx["sessions"].remove(entry)
-            if idx["activeId"] == sid:
-                for candidate in idx["sessions"]:
-                    try:
-                        _read_graph(_session_path(self.directory, candidate["id"]))
-                    except SessionError:
-                        continue
-                    idx["activeId"] = candidate["id"]
-                    break
-                else:
-                    raise SessionError("其余课题均无法读取，请先新建课题或恢复其余课题。")
+            # A different tab's active session may have become unreadable.
+            # Keep it if healthy, otherwise find a readable successor before unlinking.
+            for candidate in sorted(idx["sessions"], key=lambda item: item["id"] != idx["activeId"]):
+                try:
+                    _read_graph(_session_path(self.directory, candidate["id"]))
+                except SessionError:
+                    continue
+                idx["activeId"] = candidate["id"]
+                break
+            else:
+                raise SessionError("其余课题均无法读取，请先新建课题或恢复其余课题。")
             atomic_write_json(self.index, idx)
             self._counts.pop(sid, None)
             try:
@@ -289,10 +290,12 @@ class SessionStore:
             graph["project"] = entry["title"]
             return self._write(path, graph, inputs_by_node(_read_graph(path)))
 
-    def mutate(self, sid, change, *, completed=None):
-        """Apply a small edit to the newest data, independent of unrelated saves."""
+    def mutate(self, sid, change, *, completed=None, revision=None):
+        """Apply a small edit, optionally requiring the exact snapshot the caller read."""
         with self._lock:
             _, _, path = self._lookup(sid)
+            if revision is not None and revision != file_version(path)["revision"]:
+                raise SessionError("课题已更新，请重新读取并核对待办。", 409)
             graph = _read_graph(path)
             before = inputs_by_node(graph)
             result = change(graph)
@@ -301,6 +304,6 @@ class SessionStore:
     @staticmethod
     def _write(path, graph, before, completed=None):
         validate_graph(graph)
-        stale = invalidate_answers(before, graph, completed)
+        updates = invalidate_answers(before, graph, completed)
         atomic_write_json(path, graph)
-        return {**file_version(path), "stale": stale}
+        return {**file_version(path), **updates}

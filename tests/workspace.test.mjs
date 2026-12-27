@@ -136,3 +136,44 @@ test('a failed save stays dirty and can be retried', async t => {
   await session.flush();
   assert.equal(session.dirty, false);
 });
+
+test('recovery or download excludes invalid answers without changing the dirty graph', () => {
+  const graph = {
+    nodes: [
+      { id: 'paper', kind: 'material', excerpt: 'x = 1' },
+      ...['a', 'b', 'other'].map(id => ({ id, kind: 'question', response: '2', status: 'done' }))
+    ],
+    edges: [{ id: 'e1', source: 'paper', target: 'a' }, { id: 'e2', source: 'a', target: 'b' }]
+  };
+  const session = new GraphSession('s', { graph, tag: '"v1"' });
+  graph.nodes[0].x = 55;
+  assert.deepEqual(session.recoverySnapshot(), graph);
+  graph.nodes[0].excerpt = 'x = 3';
+  const copy = session.recoverySnapshot();
+  assert.deepEqual(copy.nodes.map(n => n.status), [undefined, 'stale', 'stale', 'done']);
+  assert.equal(copy.nodes[1].response, '2');
+  assert.equal(graph.nodes[1].status, 'done');
+  assert.equal(session.base.nodes[0].excerpt, 'x = 1');
+  graph.nodes[0].excerpt = 'x = 1';
+  graph.edges.pop();
+  assert.deepEqual(session.recoverySnapshot().nodes.map(n => n.status), [undefined, 'done', 'stale', 'done']);
+});
+
+test('a stale ancestor does not repeatedly invalidate regenerated answers and bridge prompts', () => {
+  const graph = {
+    nodes: [
+      { id: 'a', status: 'stale', response: 'old', question: 'current' },
+      { id: 'b', status: 'done', response: 'new' },
+      { id: 'c', status: 'pending', compiledContext: 'new' }
+    ],
+    edges: [{ id: 'e1', source: 'a', target: 'b' }, { id: 'e2', source: 'b', target: 'c' }]
+  };
+  const session = new GraphSession('s', { graph, tag: '"v1"' });
+  graph.nodes[0].x = 55;
+  assert.deepEqual(session.recoverySnapshot(), graph);
+  graph.nodes[0].question = 'changed again';
+  const copy = session.recoverySnapshot();
+  assert.equal(copy.nodes[1].status, 'stale');
+  assert.equal(copy.nodes[2].compiledContext, undefined);
+  assert.equal(graph.nodes[2].compiledContext, 'new');
+});

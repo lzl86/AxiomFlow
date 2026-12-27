@@ -115,24 +115,38 @@ export function walkUpAncestors(startId, nodes, edges) {
 const GENERATION_FIELDS = [
   'id', 'kind', 'title', 'question', 'excerpt', 'content', 'citation', 'code',
   'language', 'location', 'registers', 'disassembly', 'stack', 'notes',
-  'source_anchor', 'annotation_note', 'annotation_ref', 'ocrStatus', 'ocrModel', 'ocrSource'
+  'source_anchor', 'annotation_note', 'annotation_ref', 'ocrStatus', 'ocrModel', 'ocrSource',
+  'excerpt_origin'
 ];
-const ANCESTOR_FIELDS = [...GENERATION_FIELDS, 'response', 'status'];
+
+function sortedValue(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(sortedValue);
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortedValue(value[key])]));
+}
+
+export function generationInputs(node) {
+  const inputs = {};
+  for (const key of GENERATION_FIELDS) {
+    if (Object.hasOwn(node, key)) inputs[key] = sortedValue(node[key]);
+  }
+  // isSlice() consults image presence. Never include the image bytes here.
+  if (node.kind === 'material') inputs.hasImage = Boolean(node.imageUrl);
+  return inputs;
+}
 
 export function generationContext(graph, nodeId) {
   const dag = buildDag(graph.nodes, graph.edges);
   const { ordered } = traverseAncestors(nodeId, dag);
   const snapshot = ordered.map(node => {
-    const fields = node.id === nodeId ? GENERATION_FIELDS : ANCESTOR_FIELDS;
-    const inputs = {};
-    for (const key of fields) if (Object.hasOwn(node, key)) inputs[key] = node[key];
+    const inputs = generationInputs(node);
+    if (node.id !== nodeId) {
+      inputs.response = node.response;
+      inputs.status = node.status;
+    }
     return [inputs, dag.incoming.get(node.id).map(e => [e.source, e.kind || 'solid'])];
   });
-  // Object property order can change on a save. Edge order must remain significant.
-  return JSON.stringify(snapshot, (_, value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-  });
+  return JSON.stringify(snapshot);
 }
 
 /** Return a proposed edge list. Rejected drops leave the graph and undo stack intact. */

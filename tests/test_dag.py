@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from graph_validation import generation_context, validate_graph, validate_records
+from answer_history import inputs_by_node, invalidate_answers
+from graph_validation import generation_context, generation_inputs, validate_graph, validate_records
 from session_store import SessionStore, atomic_write_json
 
 
@@ -47,6 +48,31 @@ class GraphValidationTests(unittest.TestCase):
             self.assertNotEqual(snapshot, generation_context(other, "3"))
         with self.assertRaises(ValueError):
             generation_context(graph, "unknown")
+
+    def test_image_and_provenance_changes_invalidate_dependent_answers(self):
+        graph = chain(2)
+        graph["nodes"][0].update(kind="material", excerpt="SAMPLE")
+        graph["nodes"][1].update(kind="question", response="Old answer", status="done")
+        original = generation_context(graph, "1")
+        for fields in [
+            {"imageUrl": "data:image/png;base64,YQ=="},
+            {"excerpt_origin": {"kind": "answer", "node_id": "source"}},
+        ]:
+            changed = deepcopy(graph)
+            changed["nodes"][0].update(fields)
+            snapshot = generation_context(changed, "1")
+            self.assertNotEqual(snapshot, original)
+            self.assertNotIn("data:image", snapshot)
+            self.assertEqual(generation_inputs(changed["nodes"][0])["hasImage"], "imageUrl" in fields)
+            self.assertEqual(invalidate_answers(inputs_by_node(graph), changed)["stale"], ["1"])
+            self.assertEqual(changed["nodes"][1]["status"], "stale")
+
+    def test_invalid_excerpt_origin(self):
+        graph = chain(1)
+        for value in ["answer", {}, {"kind": "answer"}, {"kind": "paper", "node_id": "1"}]:
+            graph["nodes"][0]["excerpt_origin"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_records(graph)
 
     def test_empty_and_legacy_payloads(self):
         validate_graph(chain(0))

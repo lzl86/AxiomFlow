@@ -119,6 +119,89 @@ class OcrBrowserTests(unittest.TestCase):
         expect(page.locator("#ocr-draft button")).to_have_count(0)
         self.assertEqual(self.store.read(None)[1]["nodes"][0]["ocrModel"], "vision")
 
+    def test_switch_waits_for_original_session_and_preserves_manual_edit(self):
+        other = self.store.create("Other")["activeId"]
+        other_node = dict(id="slice", kind="material", x=80, y=90, title="Other figure",
+                          imageUrl=PNG, excerpt="UNRELATED", ocrStatus="done")
+        self.store.mutate(other, lambda g: g.update(nodes=[other_node]))
+        source = self.store.create("Source")["activeId"]
+        self.legacy()
+        page = self.page
+        page.locator('[data-id=slice] .node-title').click()
+        page.locator("#btn-re-ocr").click()
+        page.locator("#btn-toggle-sidebar").click()
+        target = page.locator(f'.session-item[data-id="{other}"]')
+        messages = []
+        page.once("dialog", lambda d: (messages.append(d.message), d.dismiss()))
+        target.click()
+        self.assertIn("识别", messages[0])
+        expect(page.locator("#current-session-title")).to_have_text("Source")
+        page.locator("#btn-close-sidebar").click()
+
+        with page.expect_response(saved):
+            page.locator("#node-edit-excerpt").fill("TEACHER EDIT")
+        page.locator("#btn-toggle-sidebar").click()
+        page.once("dialog", lambda d: d.accept())
+        target.click()
+        expect(page.locator("body[inert]")).to_have_count(1)
+        self.assertEqual(self.store.read(None)[0], source)
+        self.assertEqual(page.evaluate("ocr.length"), 1)
+        page.evaluate("ocr[0].reply({ok:true, analysis:'LATE TRANSCRIPTION', model_used:'vision'})")
+        expect(page.locator("#current-session-title")).to_have_text("Other")
+        expect(page.locator("body[inert]")).to_have_count(0)
+        self.assertEqual(self.store.read(other)[1]["nodes"], [other_node])
+        saved_node = self.store.read(source)[1]["nodes"][0]
+        self.assertEqual(saved_node["excerpt"], "TEACHER EDIT")
+        self.assertEqual(saved_node["ocrDraft"], "LATE TRANSCRIPTION")
+        page.locator("#btn-toggle-sidebar").click()
+        page.locator(f'.session-item[data-id="{source}"]').click()
+        expect(page.locator(".node[data-id=slice]")).to_contain_text("TEACHER EDIT")
+        self.assertEqual(page.evaluate("ocr.length"), 1)
+
+    def test_newer_transcription_loaded_from_another_tab_wins(self):
+        self.legacy()
+        page = self.page
+        page.evaluate("() => { window.job = retryOcrFormula('slice'); }")
+
+        def update(graph):
+            graph["nodes"][0].update(ocrStatus="done", ocrModel="new", excerpt="LATEST", content="LATEST")
+
+        self.store.mutate(self.store.read(None)[0], update)
+        card = page.locator(".node[data-id=slice]")
+        expect(card).to_contain_text("LATEST")
+        page.evaluate("() => { ocr[0].reply({ok:true, analysis:'OLDER'}); return window.job; }")
+        expect(card).to_contain_text("LATEST")
+        self.assertEqual(self.store.read(None)[1]["nodes"][0]["excerpt"], "LATEST")
+
+    def test_failed_ocr_save_keeps_session_open_for_retry_without_resubmitting_image(self):
+        other = self.store.create("Other")["activeId"]
+        source = self.store.create("Source")["activeId"]
+        self.legacy()
+        page = self.page
+
+        def fail_save(route):
+            if route.request.method == "POST":
+                route.fulfill(status=503, json={"error": "storage unavailable"})
+            else:
+                route.continue_()
+
+        page.route("**/api/graph?*", fail_save)
+        page.locator("[data-retry-ocr]").click()
+        page.locator("#btn-toggle-sidebar").click()
+        target = page.locator(f'.session-item[data-id="{other}"]')
+        page.once("dialog", lambda d: d.accept())
+        target.click()
+        page.evaluate("ocr[0].reply({ok:true, analysis:'RETRY SAVE', model_used:'vision'})")
+        expect(page.locator("#save-error")).to_contain_text("storage unavailable")
+        expect(page.locator("body[inert]")).to_have_count(0)
+        self.assertEqual(self.store.read(None)[0], source)
+        self.assertEqual(self.store.read(source)[1]["nodes"][0]["ocrStatus"], "failed")
+        page.unroute("**/api/graph?*", fail_save)
+        target.click()
+        expect(page.locator("#current-session-title")).to_have_text("Other")
+        self.assertEqual(self.store.read(source)[1]["nodes"][0]["excerpt"], "RETRY SAVE")
+        self.assertEqual(page.evaluate("ocr.length"), 1)
+
     def test_real_pdf_capture_has_single_image_and_recoverable_location(self):
         (server.MATERIALS_DIR / "paper.pdf").write_bytes(make_pdf())
         page = self.page
