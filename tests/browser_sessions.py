@@ -173,6 +173,33 @@ class SessionBrowserTests(unittest.TestCase):
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "A after error")
         self.assertEqual(self.store.read(self.b)[1]["nodes"][0]["question"], "")
 
+    def test_empty_workspace_and_nonoverlapping_question_placement(self):
+        self.store.switch("session_default")
+        page = self.page
+        page.set_viewport_size({"width": 1200, "height": 680})
+        page.reload()
+        page.locator("body:not([inert])").wait_for()
+        expect(page.locator("#empty-workspace")).to_be_visible()
+        page.locator("#empty-open-reader").click()
+        expect(page.locator("#paper-content h1")).to_be_visible()
+        page.locator("#btn-close-drawer").click()
+        for i in range(3):
+            with self.saved():
+                page.locator("#btn-add-question" if i else "#empty-add-question").click()
+            expect(page.locator("#empty-workspace")).to_be_hidden()
+            expect(page.locator("#node-edit-question")).to_be_focused()
+            expect(page.locator("#save-state")).to_have_text("已保存")
+            card = page.locator(".node").nth(i)
+            expect(card).to_be_in_viewport(ratio=0.99)
+            self.assertLessEqual(card.bounding_box()["x"] + card.bounding_box()["width"], 600)
+        cards = page.locator(".node").evaluate_all(
+            "nodes => nodes.map(n => [n.offsetTop, n.offsetTop + n.offsetHeight])")
+        self.assertTrue(all(prev[1] < cur[0] for prev, cur in zip(cards, cards[1:])))
+        page.reload()
+        expect(page.locator(".node")).to_have_count(3)
+        for index in range(3):
+            expect(page.locator(".node").nth(index)).to_be_in_viewport(ratio=0.99)
+
     def test_autosave_failure_blocks_navigation_until_retry(self):
         field = self.inspect()
 
@@ -186,6 +213,7 @@ class SessionBrowserTests(unittest.TestCase):
         self.page.route(pattern, offline)
         field.fill("Retained")
         expect(self.page.locator("#save-error")).to_contain_text("offline")
+        expect(self.page.locator("#save-state")).to_have_text("未保存")
         self.sidebar()
         with self.page.expect_response(lambda r: r.status == 503):
             self.page.locator(f'.session-item[data-id="{self.b}"]').click()
@@ -194,6 +222,7 @@ class SessionBrowserTests(unittest.TestCase):
         with self.saved():
             self.page.locator("#save-error button").first.click()
         expect(self.page.locator("#save-error")).to_have_count(0)
+        expect(self.page.locator("#save-state")).to_have_text("已保存")
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "Retained")
 
     def test_remote_title_merges_into_inspector_while_typing_question(self):

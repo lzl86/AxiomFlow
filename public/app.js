@@ -258,6 +258,7 @@ function activateWorkspace(next) {
   lastSavedPdfScrollTop = null;
   selectedNodeId = null;
   workspace = next;
+  setSaveState("ready");
   graph = next.graph;
   currentSessionId = next.id;
   updateCurrentSessionBadge();
@@ -293,7 +294,15 @@ function acceptWorkspaceUpdate(session, { invalidated = false } = {}) {
   }
 }
 
+function setSaveState(state) {
+  const el = document.getElementById('save-state');
+  if (el.dataset.state === state) return;
+  el.dataset.state = state;
+  el.textContent = { ready: '已载入', dirty: '待保存', pending: '保存中', saved: '已保存', error: '未保存' }[state];
+}
+
 function showSaveError(message) {
+  setSaveState('error');
   let banner = document.getElementById('save-error');
   if (!banner) {
     banner = document.createElement('div');
@@ -354,10 +363,12 @@ async function saveGraph(markDirty = true) {
   if (!session) return false;
   clearTimeout(saveTimer);
   if (markDirty) session.dirty = true;
+  if (session.dirty) setSaveState('pending');
   try {
     await session.flush();
     if (workspace !== session) return false;
     document.getElementById('save-error')?.remove();
+    setSaveState(session.dirty ? 'dirty' : 'saved');
     return true;
   } catch (error) {
     if (workspace === session) showSaveError(error.message);
@@ -368,6 +379,7 @@ async function saveGraph(markDirty = true) {
 function debouncedSave() {
   if (!workspace) return;
   workspace.dirty = true;
+  setSaveState('dirty');
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveGraph(false), 350);
 }
@@ -395,6 +407,7 @@ function startVersionPolling() {
       if (session === workspace && error.status === 404) {
         if (sessionsList.some(row => row.id === session.id)) {
           await loadSessionsListOnly();
+          setSaveState('error');
           showToastNotification('课题已在其他窗口删除。可导出当前内容，或切换课题。');
         }
       }
@@ -515,6 +528,7 @@ function getPortCenter(nodeId, isOut) {
 }
 
 function renderNodes() {
+  document.getElementById('empty-workspace').hidden = graph.nodes.length !== 0;
   world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
   nodesContainer.innerHTML = '';
   nodeElements.clear();
@@ -976,7 +990,48 @@ function appendGraphNode(node, edge = null) {
   }
   graph.nodes = nodes;
   graph.edges = edges;
+  renderNodes();
+  placeNewNode(node);
+  saveGraph();
+  selectNode(node.id);
+  requestAnimationFrame(() => renderEdges());
   return true;
+}
+
+// Find an open row in the requested column. Leave every existing card in place.
+function placeNewNode(node) {
+  const card = nodeElements.get(node.id);
+  const gap = 36;
+  const width = card.offsetWidth;
+  const height = cardHeight(card);
+  const column = [];
+  function cardHeight(element) {
+    // Tracers mount asynchronously; questions grow when their answers arrive.
+    const reserve = element.classList.contains('tracer') ? 680 :
+      element.classList.contains('question') ? 320 : 0;
+    return Math.max(element.offsetHeight, reserve);
+  }
+  for (const other of nodeElements.values()) {
+    if (other === card || other.offsetLeft >= node.x + width + gap ||
+        other.offsetLeft + other.offsetWidth + gap <= node.x) continue;
+    column.push({ top: other.offsetTop, height: cardHeight(other) });
+  }
+  for (const row of column.sort((a, b) => a.top - b.top)) {
+    if (node.y + height + gap <= row.top) break;
+    node.y = Math.max(node.y, row.top + row.height + gap);
+  }
+  card.style.top = `${node.y}px`;
+
+  // Selection opens the inspector. Pan only as far as needed to reveal the new card.
+  const canvas = document.getElementById('canvas-container');
+  const available = canvas.clientWidth - drawer.offsetWidth;
+  if (available < 120) return;
+  const bottom = Math.max(96, canvas.clientHeight - 72);
+  zoom = Math.min(zoom, (available - 36) / width);
+  pan.x = Math.max(18 - node.x * zoom, Math.min(pan.x, available - 18 - (node.x + width) * zoom));
+  pan.y = Math.max(18 - node.y * zoom, Math.min(pan.y, bottom - (node.y + card.offsetHeight) * zoom));
+  world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
+  updateZoomIndicator();
 }
 
 function applyConnection(edge, previous = null) {
@@ -1321,7 +1376,7 @@ function updateContextInspector(preserveEditor = false) {
         }
         renderNodes();
         updateContextInspector();
-        debouncedSave();
+        saveGraph();
       }
     };
   }
@@ -1635,15 +1690,7 @@ async function submitConceptInquiry() {
   const shouldAutoAsk = document.getElementById('inquiry-auto-ask').checked;
 
   const posX = parentNode ? (parentNode.x ?? 100) + 460 : 100;
-  let posY = parentNode?.y ?? 80;
-  // Independent inquiries have no parent to offset from. Reserve an empty row.
-  for (const other of [...graph.nodes].sort((a, b) => a.y - b.y)) {
-    if (!Number.isFinite(other.x) || !Number.isFinite(other.y)) continue;
-    const el = nodeElements.get(other.id);
-    if (other.x >= posX + 380 || other.x + (el?.offsetWidth || 360) + 20 <= posX) continue;
-    if (other.y >= posY + 260) break;
-    posY = Math.max(posY, other.y + (el?.offsetHeight || 240) + 36);
-  }
+  const posY = parentNode?.y ?? 80;
 
   const newNode = {
     id: newId,
@@ -1665,10 +1712,6 @@ async function submitConceptInquiry() {
     id: `e_${newId}`, source: parentNode.id, target: newId, kind: 'solid'
   })) return;
 
-  saveGraph();
-  renderNodes();
-  requestAnimationFrame(() => renderEdges());
-  selectNode(newId);
   inquiryModal.close();
   inquiryParentNode = null;
 
@@ -3290,10 +3333,6 @@ function pushAnnotationToCanvas(ann) {
     kind: isQuestion ? 'solid' : 'dashed'
   })) return;
 
-  saveGraph();
-  renderNodes();
-  requestAnimationFrame(() => renderEdges());
-  selectNode(newId);
   updateStatus(`✨ 已将批注【${rawTitle}】推入画布生成节点 #${newId}`);
 }
 
@@ -3388,6 +3427,7 @@ function initReaderAnnotationSystem() {
       annotation.note = noteInput.value;
       annotation.updatedAt = new Date().toISOString();
       workspace.dirty = true;
+      setSaveState('dirty');
       const currentReader = reader;
 
       const saveStatus = document.getElementById('bubble-save-status');
@@ -3707,10 +3747,6 @@ window.extractSelectedToCanvas = () => {
   };
 
   if (!appendGraphNode(newNode)) return;
-  saveGraph();
-  renderNodes();
-  requestAnimationFrame(() => renderEdges());
-  selectNode(newId);
   toolbar.style.display = 'none';
   window.getSelection()?.removeAllRanges();
   updateStatus(`事实素材已成功引入画布: ${citation}`);
@@ -3756,10 +3792,6 @@ window.importEntireDocumentAsMaterial = async () => {
   };
 
   if (!appendGraphNode(newNode)) return;
-  saveGraph();
-  renderNodes();
-  requestAnimationFrame(() => renderEdges());
-  selectNode(newId);
   updateStatus(`已成功将【${title}】作为客观事实锚点引入画布！`);
 };
 
@@ -3908,10 +3940,6 @@ function setupPdfSnipper() {
     };
 
     if (!appendGraphNode(newNode)) return;
-    saveGraph();
-    renderNodes();
-    requestAnimationFrame(() => renderEdges());
-    selectNode(newId);
 
     toggleSnip(false);
     transcribeFormula(newNode);
@@ -4260,6 +4288,12 @@ async function handleDeleteSession(sessionId, title) {
 function setupEventListeners() {
   const container = document.getElementById('canvas-container');
 
+  const empty = document.getElementById('empty-workspace');
+  empty.onmousedown = event => event.stopPropagation();
+  empty.onclick = event => event.stopPropagation();
+  document.getElementById('empty-add-question').onclick = () => document.getElementById('btn-add-question').click();
+  document.getElementById('empty-open-reader').onclick = () => document.getElementById('btn-toggle-reader').click();
+
   // 画布平移与点击空白处取消选中
   container.addEventListener('mousedown', (e) => {
     if (e.target.closest('.node, .port, .zoom-controls, .edge-hitarea')) return;
@@ -4527,11 +4561,8 @@ function setupEventListeners() {
       x: Math.max(40, screenCenter.x - 160),
       y: Math.max(40, screenCenter.y - 80)
     })) return;
-    saveGraph();
-    renderNodes();
-    requestAnimationFrame(() => renderEdges());
-    selectNode(newId);
     setTimeout(() => {
+      if (selectedNodeId !== newId || activeTab !== 'inspector' || !drawer.classList.contains('open')) return;
       const qInput = document.getElementById('node-edit-question');
       if (qInput) {
         qInput.focus();
@@ -4560,10 +4591,6 @@ function setupEventListeners() {
         x: screenCenter.x - 370,
         y: Math.max(40, screenCenter.y - 120)
       })) return;
-      saveGraph();
-      renderNodes();
-      requestAnimationFrame(() => renderEdges());
-      selectNode(newId);
       updateStatus("已创建微观系统沙盒卡片！");
     };
   }
@@ -4622,10 +4649,6 @@ function setupEventListeners() {
         id: `e_${newId}_${targetId}`, source: newId, target: targetId, kind: 'solid'
       })) return;
 
-      saveGraph();
-      renderNodes();
-      requestAnimationFrame(() => renderEdges());
-      selectNode(newId);
       closeCodeModal();
       updateStatus(`已创建源码实证卡片 #${newId}！`);
     };
@@ -5798,10 +5821,6 @@ function initSelectionToolbar() {
     if (!appendGraphNode(newMat)) return;
     if (document.getElementById('card-modal').open) closeCardModal();
 
-    saveGraph();
-    renderNodes();
-    requestAnimationFrame(() => renderEdges());
-    selectNode(newId);
     updateStatus(`已保存独立的${excerptLabel(selectionOrigin)}，连接到其他问题后可作参考。`);
   };
 

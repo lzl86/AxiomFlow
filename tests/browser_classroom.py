@@ -101,8 +101,11 @@ class ClassroomTests(unittest.TestCase):
         page.goto(self.url)
         page.locator("#btn-add-tracer").click()
         selector = page.locator("#node-edit-tracer")
-        with page.expect_response(saved):
+        # The initial add and the later module choice are separate saves.
+        with page.expect_response(lambda r: saved(r) and r.ok and
+                                   r.request.post_data_json["nodes"][0]["tracer"] == "spring_demo"):
             selector.select_option("spring_demo")
+        expect(page.locator("#save-state")).to_have_text("已保存")
         expect(page.locator(".tr-title")).to_have_text(title)
         expect(page.locator(".tr-subtitle")).to_have_text(subtitle)
         page.reload()
