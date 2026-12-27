@@ -69,11 +69,22 @@ class AnnotationBrowserTests(unittest.TestCase):
         }""")
         expect(self.page.locator("#reader-annotation-toolbar")).to_be_visible()
 
+    def wait_for_fitted_page(self, num):
+        # The generated fixture has square 200pt pages. PDF.js rounds canvas
+        # dimensions down after applying the available-width scale.
+        width = self.page.locator("#pdf-view-container").evaluate(
+            "view => Math.floor((view.clientWidth - 40) / 200 * 200)"
+        )
+        expect(self.page.locator(f"#pdf-slot-{num}")).to_have_css("width", f"{width}px")
+
     def test_pdf_note_immediately_closed_and_switched_survives(self):
         self.open("book.pdf")
         p = self.page
         p.locator("#btn-toggle-outline").click()
         p.locator('.outline-item[data-page="8"]').click()
+        # Navigation can reach the requested page on the old canvas while
+        # ResizeObserver is still fitting the document beside the outline.
+        self.wait_for_fitted_page(8)
         line = p.locator("#pdf-slot-8 .textLayer span").first
         expect(line).to_be_in_viewport()
         self.select_text(line)
@@ -88,6 +99,29 @@ class AnnotationBrowserTests(unittest.TestCase):
         badge.click()
         expect(p.locator("#bubble-note-input")).to_have_value("Remember the methods")
         self.assertEqual(self.store.read(self.reading)[1]["activeDoc"]["currentPage"], 8)
+
+    def test_pdf_drag_survives_resize_until_annotation(self):
+        self.open("book.pdf")
+        p = self.page
+        line = p.locator("#pdf-slot-1 .textLayer span").first
+        expect(line).to_be_in_viewport()
+        self.wait_for_fitted_page(1)
+        line.scroll_into_view_if_needed()
+        box = line.bounding_box()
+        y = box["y"] + box["height"] / 2
+        p.mouse.move(box["x"] + 1, y)
+        p.mouse.down()
+        p.mouse.move(box["x"] + box["width"] - 1, y, steps=5)
+        p.mouse.up()
+        expect(p.locator("#reader-annotation-toolbar")).to_be_visible()
+        p.set_viewport_size({"width": 1480, "height": 960})
+        # Cover the drawer transition and the reader's debounced reflow.
+        p.wait_for_timeout(500)
+        self.assertEqual(p.evaluate("String(window.getSelection())"), "Page 1")
+        p.locator("#btn-ann-write-note").click()
+        expect(p.locator("#bubble-quote")).to_contain_text("Page 1")
+        self.wait_for_fitted_page(1)
+        expect(p.locator("#pdf-slot-1 .pdf-ann-badge")).to_be_visible()
 
     def test_markdown_repeat_text_restore_edit_and_delete(self):
         self.open("paper.md")
