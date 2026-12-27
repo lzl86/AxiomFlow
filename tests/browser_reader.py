@@ -144,6 +144,29 @@ class ReaderBrowserTests(unittest.TestCase):
                 expect(self.page.locator(target)).to_contain_text(expected)
                 self.assertEqual(self.store.read(None)[1]["activeDoc"]["name"], current)
 
+    def test_page_number_jump_does_not_allocate_intermediate_canvases(self):
+        self.select("first.pdf")
+        page = self.page
+        expect(page.locator("#pdf-slot-1 .textLayer")).to_contain_text("First PDF")
+        paints = page.locator("#pdf-continuous-scroll").evaluate_handle("""list => {
+            const pages = new Set();
+            const observer = new MutationObserver(records => {
+              for (const record of records) {
+                if (record.target.matches('canvas.pdf-canvas')) {
+                  pages.add(Number(record.target.parentElement.dataset.page));
+                }
+              }
+            });
+            observer.observe(list, { attributes: true, attributeFilter: ['width'], subtree: true });
+            return { pages, observer };
+        }""")
+        page.fill("#pdf-page-input", "30")
+        page.locator("#pdf-page-input").press("Enter")
+        expect(page.locator("#pdf-slot-30 .textLayer")).to_contain_text("First PDF")
+        rendered = paints.evaluate("p => { p.observer.disconnect(); return [...p.pages]; }")
+        self.assertIn(30, rendered)
+        self.assertFalse(set(rendered).intersection(range(8, 24)), rendered)
+
     def test_evict_distant_pages_and_restore_annotated_page(self):
         self.select("first.pdf")
         badge = self.page.locator('#pdf-slot-1 .pdf-ann-badge[data-ann-id="note1"]')

@@ -2778,7 +2778,7 @@ function updateCurrentPageOnScroll() {
   if (document.activeElement !== input) input.value = currentPdfPageNum;
 }
 
-function scrollToPage(num, smooth = true) {
+function scrollToPage(num, smooth = false) {
   if (!currentPdfDoc || !pdfPages) return;
   const target = Math.max(1, Math.min(currentPdfDoc.numPages, parseInt(num, 10) || 1));
   currentPdfPageNum = target;
@@ -2789,7 +2789,10 @@ function scrollToPage(num, smooth = true) {
     const top = view.scrollTop + slot.getBoundingClientRect().top - view.getBoundingClientRect().top;
     // A pending panel resize remounts the slots, cutting off smooth scrolling.
     const resizing = Math.abs(view.clientWidth - pdfPages.width) >= 2;
-    view.scrollTo({ top, behavior: smooth && !resizing ? 'smooth' : 'instant' });
+    // Animating a long jump would ask PDF.js to paint every intervening page.
+    const nearby = Math.abs(top - view.scrollTop) <= 2 * view.clientHeight;
+    const animate = smooth && nearby && !resizing && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    view.scrollTo({ top, behavior: animate ? 'smooth' : 'instant' });
   }
 }
 
@@ -2803,14 +2806,14 @@ function setupPdfControls() {
   if (btnPrev) {
     btnPrev.onclick = () => {
       if (currentPdfPageNum <= 1) return;
-      scrollToPage(currentPdfPageNum - 1);
+      scrollToPage(currentPdfPageNum - 1, true);
     };
   }
 
   if (btnNext) {
     btnNext.onclick = () => {
       if (!currentPdfDoc || currentPdfPageNum >= currentPdfDoc.numPages) return;
-      scrollToPage(currentPdfPageNum + 1);
+      scrollToPage(currentPdfPageNum + 1, true);
     };
   }
 
