@@ -32,7 +32,9 @@ class StartupTests(unittest.TestCase):
                 yield line.split()[-1]
             finally:
                 child.terminate()
-                child.wait(timeout=10)
+                # A Windows venv launcher may exit before its Python child
+                # releases the workspace lock. Wait for their shared pipe's EOF.
+                child.communicate(timeout=10)
 
     def test_ephemeral_http_port_retries_browser_blocked_assignment(self):
         blocked = Mock(server_port=1719)
