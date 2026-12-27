@@ -237,7 +237,7 @@ function activateWorkspace(next) {
   pendingAnnotationSelection = null;
   inquiryParentNode = null;
   neighborhoodActiveContext = null;
-  inquiryModal.style.display = 'none';
+  inquiryModal.close();
   zoomRatio = 1;
   lastSavedPdfScrollTop = null;
   selectedNodeId = null;
@@ -450,7 +450,13 @@ function attachTracer(node, slot) {
 }
 
 function closeCardModal() {
-  document.getElementById('card-modal').style.display = 'none';
+  const modal = document.getElementById('card-modal');
+  const selectionTools = modal.querySelector('#selection-toolbar');
+  if (selectionTools) {
+    selectionTools.style.display = 'none';
+    document.body.appendChild(selectionTools);
+  }
+  modal.close();
   if (!fullscreenTracer) return;
   const { host, slot, unmount } = fullscreenTracer;
   unmount?.pause?.();
@@ -1501,7 +1507,7 @@ function openConceptInquiryModal(node, initialConcept = null) {
       : '';
   }
 
-  inquiryModal.style.display = 'flex';
+  inquiryModal.showModal();
   setTimeout(() => {
     textarea.focus();
   }, 100);
@@ -1573,7 +1579,7 @@ async function submitConceptInquiry() {
   renderNodes();
   requestAnimationFrame(() => renderEdges());
   selectNode(newId);
-  inquiryModal.style.display = 'none';
+  inquiryModal.close();
   inquiryParentNode = null;
 
   neighborhoodActiveContext = null;
@@ -2462,7 +2468,7 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
     };
     select.onchange();
 
-    inquiryModal.style.display = 'flex';
+    inquiryModal.showModal();
     setTimeout(() => {
       textarea.focus();
     }, 100);
@@ -3256,21 +3262,8 @@ function initReaderAnnotationSystem() {
       e.stopPropagation();
       if (!pendingAnnotationSelection) return;
       const text = pendingAnnotationSelection.text;
-      try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(text);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = text;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          document.body.removeChild(ta);
-        }
-        updateStatus(`已复制划选内容 (${text.length} 字)`);
-      } catch (err) {
-        console.warn("复制异常:", err);
-      }
+      if (!await copyCardText(text)) return;
+      updateStatus(`已复制划选内容 (${text.length} 字)`);
       if (annToolbar) annToolbar.style.display = 'none';
       window.getSelection()?.removeAllRanges();
     };
@@ -3439,7 +3432,7 @@ function initReaderAnnotationSystem() {
 
   // 13. Esc 快捷键关闭便签与工具条
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
       if (annToolbar) annToolbar.style.display = 'none';
       closeNoteBubble();
     }
@@ -4917,12 +4910,12 @@ function setupEventListeners() {
       });
     }
     
-    modal.style.display = 'flex';
+    modal.showModal();
   };
 
   window.closeEngineDiagnosticModal = () => {
     const modal = document.getElementById('engine-diag-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) modal.close();
   };
 
   // 绑定诊断弹窗按钮事件
@@ -5166,7 +5159,7 @@ function setupEventListeners() {
     invalidateProbeResults();
 
     updatePresetButtonsState(apiBase);
-    settingsModal.style.display = 'flex';
+    settingsModal.showModal();
     return true;
   };
 
@@ -5179,7 +5172,7 @@ function setupEventListeners() {
   function closeSettings() {
     invalidateProbeResults();
     resetKeyInput();
-    settingsModal.style.display = 'none';
+    settingsModal.close();
   }
   document.getElementById('btn-close-settings').onclick = closeSettings;
   document.getElementById('btn-cancel-settings').onclick = closeSettings;
@@ -5250,14 +5243,14 @@ function setupEventListeners() {
   // 概念追问与邻域研读弹窗控制
   const btnCloseInquiry = document.getElementById('btn-close-inquiry');
   if (btnCloseInquiry) btnCloseInquiry.onclick = () => {
-    inquiryModal.style.display = 'none';
+    inquiryModal.close();
     neighborhoodActiveContext = null;
     const banner = document.getElementById('inquiry-neighborhood-banner');
     if (banner) banner.style.display = 'none';
   };
   const btnCancelInquiry = document.getElementById('btn-cancel-inquiry');
   if (btnCancelInquiry) btnCancelInquiry.onclick = () => {
-    inquiryModal.style.display = 'none';
+    inquiryModal.close();
     neighborhoodActiveContext = null;
     const banner = document.getElementById('inquiry-neighborhood-banner');
     if (banner) banner.style.display = 'none';
@@ -5312,8 +5305,17 @@ function setupEventListeners() {
     restoreSessionFile(file);
   };
 
+  // Native dialogs own keyboard focus. Escape uses the same cleanup as the close button.
+  for (const modal of document.querySelectorAll('dialog.modal-backdrop')) {
+    modal.addEventListener('cancel', event => {
+      event.preventDefault();
+      modal.querySelector('.modal-close-btn').click();
+    });
+  }
+
   // 全局快捷键与 Esc 键
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.defaultPrevented || document.querySelector('dialog[open]')) return;
     // 全局 Ctrl+Z / Cmd+Z 撤销（非输入框内生效）
     if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z') && !e.shiftKey) {
       const activeEl = document.activeElement;
@@ -5345,11 +5347,6 @@ function setupEventListeners() {
       }
       const sidebar = document.getElementById('sidebar-sessions');
       if (sidebar && sidebar.classList.contains('open')) closeSidebar();
-      if (cardModal && cardModal.style.display === 'flex') closeCardModal();
-      if (inquiryModal && inquiryModal.style.display === 'flex') inquiryModal.style.display = 'none';
-      if (settingsModal && settingsModal.style.display === 'flex') closeSettings();
-      const codeModal = document.getElementById('code-modal');
-      if (codeModal && codeModal.style.display === 'flex') closeCodeModal();
     }
   });
 }
@@ -5462,7 +5459,7 @@ function closePortPopover() {
 
 function openCodeModal() {
   const modal = document.getElementById('code-modal');
-  if (!modal || modal.style.display === 'flex') return;
+  if (!modal || modal.open) return;
   document.getElementById('code-modal-lang').value = 'c';
   const titleInput = document.getElementById('code-modal-title');
   const citationInput = document.getElementById('code-modal-citation');
@@ -5486,7 +5483,7 @@ function openCodeModal() {
     });
   }
 
-  modal.style.display = 'flex';
+  modal.showModal();
   // Typing (including typing then clearing) takes priority over delayed clipboard reads.
   contentInput.oninput = () => { codePasteRequest++; };
   contentInput.focus();
@@ -5496,7 +5493,7 @@ function openCodeModal() {
 function closeCodeModal() {
   codePasteRequest++;
   const modal = document.getElementById('code-modal');
-  if (modal) modal.style.display = 'none';
+  if (modal) modal.close();
 }
 
 let codePasteRequest = 0;
@@ -5588,6 +5585,9 @@ function initSelectionToolbar() {
       const posX = Math.max(100, Math.min(window.innerWidth - 100, rect.left + rect.width / 2));
       let posY = rect.top;
 
+      if (toolbar.parentElement !== (cardModal || document.body)) {
+        (cardModal || document.body).appendChild(toolbar);
+      }
       toolbar.style.display = 'flex';
       toolbar.style.left = `${posX}px`;
       toolbar.style.top = `${posY}px`;
@@ -5611,35 +5611,11 @@ function initSelectionToolbar() {
     }
   });
 
-  // 复制按钮点击 (优先 Clipboard API，失败自动降级到 execCommand)
+  // 复制完成后仅更新对应选区。
   btnCopy.onclick = async (e) => {
     e.stopPropagation();
-    let copied = false;
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(currentSelectionText);
-        copied = true;
-      }
-    } catch (err) {
-      console.warn("Clipboard API 降级:", err);
-    }
-
-    if (!copied) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = currentSelectionText;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        copied = document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch (err2) {
-        console.error("execCommand 复制异常:", err2);
-      }
-    }
-
+    const text = currentSelectionText;
+    if (!await copyCardText(text) || text !== currentSelectionText) return;
     btnCopy.innerText = '已复制';
     btnCopy.classList.add('copied');
     updateStatus(`已划线复制 ${currentSelectionText.length} 字到剪贴板`);
@@ -5713,6 +5689,7 @@ function initSelectionToolbar() {
       return;
     }
 
+    if (e.isComposing || document.querySelector('dialog[open]:not(#card-modal)')) return;
     if (toolbar.style.display === 'flex' && currentSelectionText) {
       if (e.key === 'e' || e.key === 'E') {
         e.preventDefault();
@@ -5838,7 +5815,7 @@ function openCardFullscreen(node) {
     if (await copyCardText(fullText)) alert("已将卡片 Markdown 全文复制到剪贴板！");
   };
 
-  modal.style.display = 'flex';
+  modal.showModal();
 }
 
 // Sugiyama 拓扑自动分层排布
@@ -6076,13 +6053,31 @@ function sourceText(node) {
 }
 
 async function copyCardText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    alert("复制失败，请手动选择复制。");
-    return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Respect a rejected clipboard request, and keep the original selection.
+    }
+  } else {
+    const field = document.createElement('textarea');
+    const previous = document.activeElement;
+    field.value = text;
+    field.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    (previous?.closest('dialog[open]') || document.body).appendChild(field);
+    try {
+      field.select();
+      if (document.execCommand('copy')) return true;
+    } catch {
+      // The browser does not support legacy copying.
+    } finally {
+      field.remove();
+      previous?.focus({ preventScroll: true });
+    }
   }
+  alert("复制失败，请手动选择复制。");
+  return false;
 }
 
 window.copySnippetText = async function(nodeId, event) {

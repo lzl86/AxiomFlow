@@ -1051,7 +1051,14 @@ body {
 }
 
 /* 模态对话框 (Modal) */
-.modal-backdrop {
+.modal-backdrop::backdrop { background: transparent; }
+.modal-backdrop[open] {
+  color: inherit;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  max-width: none;
+  max-height: none;
   position: fixed;
   top: 0;
   left: 0;
@@ -1072,6 +1079,7 @@ body {
 }
 
 .modal-card {
+  max-height: 94vh;
   width: 580px;
   max-width: 90vw;
   background: #111622;
@@ -1106,6 +1114,8 @@ body {
 }
 
 .modal-body {
+  overflow: auto;
+  min-height: 0;
   padding: 20px;
   user-select: text;
 }
@@ -4024,4 +4034,18 @@ body {
   line-height: 1.5;
   overflow-wrap: anywhere;
   color: var(--text-secondary);
+}
+
+.modal-header,
+.card-modal-header { flex-shrink: 0; }
+.modal-header > :first-child,
+.card-modal-header > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.modal-close-btn { flex-shrink: 0; }
+@media (max-width: 540px) {
+  .modal-header, .card-modal-header { padding: 10px 12px; }
+  .card-modal-header { flex-wrap: wrap; gap: 6px; }
+  #modal-card-id, .card-modal-footer > :last-child { display: none; }
+  .modal-body { padding: 12px; }
+  .modal-body .inquiry-textarea { min-width: 0; }
+  .modal-body .btn { white-space: normal; }
 }

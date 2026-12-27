@@ -42,6 +42,49 @@ class ClassroomTests(unittest.TestCase):
         self.assertFalse(self.errors)
         self.assertFalse(self.page.evaluate("window.violations"))
 
+    def test_modal_focus_and_short_screen_submission(self):
+        page = self.page
+        page.set_viewport_size({"width": 800, "height": 440})
+        page.goto(self.url)
+        page.locator("#btn-open-settings").click()
+        settings = page.get_by_role("dialog", name="模型配置")
+        expect(settings).to_be_visible()
+        page.keyboard.press("Alt+c")
+        page.keyboard.press("Control+b")
+        expect(page.locator("#code-modal")).to_be_hidden()
+        expect(page.locator("#sidebar-sessions")).not_to_have_class("sidebar-sessions open")
+        page.keyboard.press("Tab")
+        self.assertTrue(settings.evaluate("el => el.contains(document.activeElement)"))
+        page.keyboard.press("Escape")
+        expect(settings).to_be_hidden()
+        expect(page.locator("#btn-open-settings")).to_be_focused()
+        page.locator("#btn-add-code").click()
+        page.locator("#code-modal-content").fill("return 0;")
+        with page.expect_response(saved):
+            page.locator("#btn-submit-code-modal").click()
+        expect(page.locator("#node-edit-code")).to_have_value("return 0;")
+
+    def test_card_selection_toolbar_is_accessible_inside_modal(self):
+        page = self.page
+        node = dict(id="n", title="Example", kind="question", question="What?",
+                    response="A verifiable observation", status="done", x=80, y=80)
+        self.store.mutate(None, lambda g: g.update(nodes=[node]))
+        page.goto(self.url)
+        page.locator(".node-btn-expand").click()
+        text = page.locator("#modal-card-body").get_by_text("A verifiable observation", exact=True).last
+        text.evaluate("""el => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          window.getSelection().removeAllRanges();
+          window.getSelection().addRange(range);
+          el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        }""")
+        page.locator("#card-modal #sel-btn-copy").click()
+        self.assertEqual(page.evaluate("window.copied"), "A verifiable observation")
+        page.keyboard.press("Escape")
+        expect(page.locator("#card-modal")).to_be_hidden()
+        expect(page.locator("body > #selection-toolbar")).to_have_count(1)
+
     def test_source_shortcut_paste_and_copy_preserve_code_and_provenance(self):
         page = self.page
         page.goto(self.url)

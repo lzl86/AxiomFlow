@@ -269,7 +269,7 @@
   </aside>
 
   <!-- 深入询问概念与分支展开弹窗 -->
-  <div id="inquiry-modal" class="modal-backdrop" style="display: none;">
+  <dialog id="inquiry-modal" class="modal-backdrop" aria-label="追问概念">
     <div class="modal-card" style="max-height: 94vh;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -279,7 +279,7 @@
             <p id="inquiry-parent-title" style="font-size: 12px; color: #94a3b8; margin-top: 2px;">来源: ...</p>
           </div>
         </div>
-        <button id="btn-close-inquiry" class="modal-close-btn">✕</button>
+        <button id="btn-close-inquiry" class="modal-close-btn" aria-label="关闭">✕</button>
       </div>
 
       <div class="modal-body" style="overflow-y: auto;">
@@ -333,10 +333,10 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 源码公理与算法实证录入弹窗 (剪贴板建卡极速通道) -->
-  <div id="code-modal" class="modal-backdrop" style="display: none;">
+  <dialog id="code-modal" class="modal-backdrop" aria-label="录入源码">
     <div class="modal-card" style="width: 660px; max-width: 95vw;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -346,7 +346,7 @@
             <p style="font-size: 11.5px; color: #94a3b8; margin-top: 2px;">将内核代码、并发时序流或算法片段挂载为物理公理实证节点 (快捷键: Alt+C)</p>
           </div>
         </div>
-        <button id="btn-close-code-modal" class="modal-close-btn">✕</button>
+        <button id="btn-close-code-modal" class="modal-close-btn" aria-label="关闭">✕</button>
       </div>
 
       <div class="modal-body">
@@ -403,10 +403,10 @@ void eval(char *cmdline) {
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 模型与接口设置弹窗 -->
-  <div id="settings-modal" class="modal-backdrop" style="display: none;">
+  <dialog id="settings-modal" class="modal-backdrop" aria-label="模型配置">
     <div class="modal-card" style="width: 560px; max-width: 95vw; max-height: 94vh;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -416,7 +416,7 @@ void eval(char *cmdline) {
             <p style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">选择接口、推理模型与视觉模型。仅向信任的服务商发送研究资料。</p>
           </div>
         </div>
-        <button id="btn-close-settings" class="modal-close-btn">✕</button>
+        <button id="btn-close-settings" class="modal-close-btn" aria-label="关闭">✕</button>
       </div>
 
       <div class="modal-body" style="padding: 16px 20px; overflow: auto;">
@@ -553,10 +553,10 @@ void eval(char *cmdline) {
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 引擎连接异常诊断与自愈向导弹窗 -->
-  <div id="engine-diag-modal" class="modal-backdrop" style="display: none; z-index: 10000;">
+  <dialog id="engine-diag-modal" class="modal-backdrop" aria-label="模型服务诊断">
     <div class="modal-card" style="width: 540px; max-width: 95vw;">
       <div class="modal-header" style="border-bottom: 1px solid var(--border-color); padding: 14px 18px; display: flex; align-items: center; justify-content: space-between;">
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -566,7 +566,7 @@ void eval(char *cmdline) {
             <p id="diag-modal-subtitle" style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">检测到反向代理或模型接口通信异常</p>
           </div>
         </div>
-        <button id="btn-close-diag-modal" class="modal-close-btn" title="关闭诊断">✕</button>
+        <button id="btn-close-diag-modal" class="modal-close-btn" aria-label="关闭" title="关闭诊断">✕</button>
       </div>
       <div class="modal-body" style="padding: 18px 20px;">
         <div id="diag-error-summary" style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; padding: 10px 14px; margin-bottom: 14px; color: #fca5a5; font-size: 12.5px; line-height: 1.5; font-weight: 500;">
@@ -599,10 +599,10 @@ void eval(char *cmdline) {
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 单卡片沉浸式全屏学术阅读弹窗 (双击卡片或点击卡片右上角放大图标触发) -->
-  <div id="card-modal" class="modal-backdrop" style="display: none;">
+  <dialog id="card-modal" class="modal-backdrop" aria-label="卡片阅读">
     <div class="card-modal-container">
       <div class="card-modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
@@ -612,7 +612,7 @@ void eval(char *cmdline) {
         </div>
         <div style="display: flex; gap: 8px; align-items: center;">
           <button id="modal-btn-copy" class="btn" style="padding: 4px 10px; font-size: 12px;" title="复制当前卡片完整 Markdown 文本">复制内容</button>
-          <button id="btn-close-card-modal" class="modal-close-btn" title="关闭 (Esc)">✕</button>
+          <button id="btn-close-card-modal" class="modal-close-btn" aria-label="关闭" title="关闭 (Esc)">✕</button>
         </div>
       </div>
 
@@ -623,7 +623,7 @@ void eval(char *cmdline) {
         <div style="font-size: 11px; color: #64748b;">[提示] 在画布上双击任意卡片均可进入全屏阅读 · 按 Esc 退出</div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 划词快捷工具栏 (Floating Selection Toolbar) -->
   <div id="selection-toolbar" class="selection-toolbar" style="display: none;">
