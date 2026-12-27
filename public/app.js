@@ -3684,7 +3684,7 @@ function handlePdfTextSelection(e) {
     }
 
     const text = selection.toString().trim();
-    if (text.length < 2) {
+    if (!text) {
       if (annToolbar) annToolbar.style.display = 'none';
       return;
     }
@@ -5790,7 +5790,10 @@ function initSelectionToolbar() {
       currentSelectionNodeId = selectedNodeId;
     }
 
-    currentSelectionText = text;
+    const range = selection.getRangeAt(0);
+    const rich = validContainer.querySelectorAll('[data-equation], .code-block-wrapper');
+    currentSelectionText = Array.from(rich).some(el => range.intersectsNode(el))
+      ? (markdownQuote(validContainer, range)?.text || text) : text;
     selectionWorkspace = workspace;
     const source = graph.nodes.find(n => n.id === currentSelectionNodeId);
     const type = containerEl.closest('[data-model-answer]') ? 'answer'
@@ -5800,7 +5803,6 @@ function initSelectionToolbar() {
     if (selectionOrigin) btnMaterial.title = `存为独立的${excerptLabel(selectionOrigin)}，不会连回来源节点（快捷键 E）`;
 
     try {
-      const range = selection.getRangeAt(0);
       const rect = range.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) {
         toolbar.style.display = 'none';

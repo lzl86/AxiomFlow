@@ -34,6 +34,8 @@ function codeBlock(code, lang, highlightCode) {
 
 function equation(literal, expression, displayMode) {
   const wrapper = document.createElement(displayMode ? 'div' : 'span');
+  // Preserve the exact source delimiters for copying and annotations.
+  wrapper.dataset.equation = literal;
   if (displayMode) wrapper.className = 'math-display';
   try {
     window.katex.render(expression.trim(), wrapper, {

@@ -142,6 +142,34 @@ class AnnotationBrowserTests(unittest.TestCase):
         self.wait_for_fitted_page(1)
         expect(p.locator("#pdf-slot-1 .pdf-ann-badge")).to_be_visible()
 
+    def test_markdown_quotes_preserve_tex_and_exclude_hidden_code_and_controls(self):
+        path = server.MATERIALS_DIR / "equations.md"
+        formula = "$$I(x)=I_0 e^{-kx}$$"
+        inline = "实验测得 $E = mc^2$，单位焦耳。"
+        code = "x = 4\nprint(x)"
+        path.write_text(f"{inline}\n\n{formula}\n\n```python\n{code}\n```\n\n{formula}", encoding="utf8")
+        self.open(path.name)
+        p = self.page
+        doc = p.locator("#paper-content")
+        for el, expected in [(doc.locator("p").first, inline),
+                             (doc.locator(".math-display").last, formula),
+                             (doc.locator(".code-block-wrapper"), code)]:
+            self.select_text(el)
+            p.locator("#btn-ann-write-note").click()
+            expect(p.locator("#bubble-quote")).to_have_text(f"“{expected}”")
+            p.locator("#bubble-btn-close").click()
+            expect(p.locator("#save-state")).to_have_text("已保存")
+        notes = self.store.read(self.reading)[1]["annotations"]
+        self.assertEqual([ann["text"] for ann in notes], [inline, formula, code])
+        p.reload()
+        p.locator("#btn-toggle-reader").click()
+        expect(doc.locator(".katex")).to_have_count(3)
+        expect(doc.locator("mark .math-display")).to_have_count(1)
+        expect(doc.locator(".math-display").first.locator("xpath=parent::mark")).to_have_count(0)
+        expect(doc.locator(".raw-code-stash mark, .code-block-header mark, .katex mark")).to_have_count(0)
+        doc.locator(".math-display").last.click()
+        expect(p.locator("#bubble-quote")).to_have_text(f"“{formula}”")
+
     def test_markdown_repeat_text_restore_edit_and_delete(self):
         self.open("paper.md")
         p = self.page

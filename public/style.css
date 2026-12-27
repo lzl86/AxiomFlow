@@ -3085,6 +3085,8 @@ body:has(.drawer.open) #empty-workspace { display: none; }
   overflow-wrap: anywhere;
 }
 
+.md-ann-highlight:has(> .math-display) { display: block; }
+
 .md-ann-highlight {
   color: inherit;
   border-bottom: 2px solid;
