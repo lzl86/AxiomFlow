@@ -77,6 +77,25 @@ class AnnotationBrowserTests(unittest.TestCase):
         )
         expect(self.page.locator(f"#pdf-slot-{num}")).to_have_css("width", f"{width}px")
 
+    def test_bad_ai_outline_keeps_bookmarks_and_can_be_retried(self):
+        self.open("book.pdf")
+        page = self.page
+        page.locator("#btn-toggle-outline").click()
+        native = page.locator('.outline-item[data-page="8"]')
+        expect(native).to_be_visible()
+        button = page.locator("#btn-ai-outline")
+        page.route("**/api/paper-outline", lambda route: route.fulfill(
+            status=502, json={"ok": False, "error": "Model unavailable"}), times=1)
+        button.click()
+        expect(page.locator(".outline-notice")).to_contain_text("Model unavailable")
+        expect(native).to_be_visible()
+        page.route("**/api/paper-outline", lambda route: route.fulfill(json={
+            "ok": True, "source": "ai", "outline": [{"title": "Retry", "page": 6, "level": 1}]}))
+        button.click()
+        expect(page.locator(".outline-notice")).to_have_count(0)
+        page.locator('.outline-item[data-page="6"]').click()
+        expect(page.locator("#pdf-slot-6 .textLayer span").first).to_be_in_viewport()
+
     def test_pdf_note_immediately_closed_and_switched_survives(self):
         self.open("book.pdf")
         p = self.page

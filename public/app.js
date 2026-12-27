@@ -1924,6 +1924,7 @@ function startReading(mode, title) {
   pdfPages = null;
   reader?.loading?.destroy().catch(() => {});
   reader = { session: workspace, controller: new AbortController() };
+  document.getElementById("btn-ai-outline").disabled = false;
   currentPdfDoc = null;
   currentPdfOutline = [];
   currentPdfPageNum = 1;
@@ -2287,9 +2288,16 @@ async function requestAiOutline(aiFallback = false) {
     updateStatus('请先在阅读器中载入文献资产');
     return;
   }
-  treeContainer.innerHTML = '<div style="color: #64748b; padding: 12px; text-align: center;">正在通过服务端解析大纲骨架...</div>';
+  const button = document.getElementById('btn-ai-outline');
+  if (button.disabled) return;
+  button.disabled = true;
+  const notice = document.createElement('div');
+  notice.setAttribute('role', 'status');
+  notice.className = 'outline-notice';
+  notice.textContent = '正在提取目录，现有书签仍可使用。';
+  treeContainer.querySelector('.outline-notice')?.remove();
+  treeContainer.prepend(notice);
   try {
-    current.manualOutline = true;
     const res = await fetch('/api/paper-outline', {
       signal: current.controller.signal,
       method: 'POST',
@@ -2298,18 +2306,21 @@ async function requestAiOutline(aiFallback = false) {
     });
     const data = await res.json();
     if (reader !== current) return;
-    if (data.ok && data.outline && data.outline.length > 0) {
-      currentPdfOutline = buildNestedOutline(data.outline);
-      renderOutlineTree(currentPdfOutline);
-      updateStatus(`大纲骨架已就绪 (${data.source === 'native' ? '原生书签' : (data.source === 'ai' ? 'AI 提取' : '文档结构')}, 共 ${data.outline.length} 项)`);
-    } else {
-      updateStatus('未能提取到大纲结构');
-      if (currentPdfDoc) renderFallbackOutline(currentPdfDoc.numPages);
+    if (!data.ok || !Array.isArray(data.outline) || !data.outline.length) {
+      throw new Error(data.error || '未能提取到章节。');
     }
+    const outline = buildNestedOutline(data.outline);
+    current.manualOutline = true;
+    currentPdfOutline = outline;
+    refreshOutlineHeatmap();
+    updateStatus(`大纲已就绪，共 ${data.outline.length} 项`);
   } catch (err) {
     if (reader !== current) return;
-    console.warn('提取大纲失败:', err);
-    updateStatus(`提取大纲失败: ${err.message}`);
+    refreshOutlineHeatmap();
+    notice.textContent = `提取失败，${err.message} 可继续使用原目录。`;
+    treeContainer.prepend(notice);
+  } finally {
+    if (reader === current) button.disabled = false;
   }
 }
 window.requestAiOutline = requestAiOutline;

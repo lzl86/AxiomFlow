@@ -4017,3 +4017,11 @@ body {
 .startup-error p { margin: 12px 0 20px; line-height: 1.6; }
 .startup-error button[hidden] { display: none; }
 .startup-error::backdrop { background: #080c14bf; }
+
+.outline-notice {
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}

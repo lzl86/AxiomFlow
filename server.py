@@ -115,6 +115,17 @@ def resolve_vision_model(conf):
     return (conf.get("vision_model") or "").strip() or conf["model"]
 
 
+def completion_text(response):
+    """Reject bad upstream responses before any graph write or OCR update."""
+    try:
+        content = json.load(response)["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        raise SessionError("模型响应格式无效，请检查 Chat Completions 接口。", 502) from exc
+    if not isinstance(content, str) or not content.strip():
+        raise SessionError("模型未返回有效文本。", 502)
+    return content
+
+
 def get_config():
     return read_config(CONFIG_FILE)
 
@@ -430,11 +441,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 )
 
                 with open_model(req, timeout=120) as res:
-                    res_json = json.loads(res.read().decode("utf-8"))
-                    answer_text = res_json["choices"][0]["message"]["content"]
-
-                if not isinstance(answer_text, str) or not answer_text.strip():
-                    raise SessionError("模型未返回有效文本。", 502)
+                    answer_text = completion_text(res)
 
                 def complete(graph):
                     node = node_by_id(graph, node_id)
@@ -457,11 +464,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 raise
             except Exception as e:
                 diag = analyze_api_exception(e, api_base or "未设置", model or "未指定")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps(diag, ensure_ascii=False).encode("utf-8"))
-            return
+                return self._json(diag, 502)
 
         elif parsed.path in ("/api/ask", "/api/answer"):
             data = _json_object(post_data)
@@ -486,10 +489,13 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             api_base = ""
             model = ""
             try:
-                req_data = json.loads(post_data.decode("utf-8"))
+                req_data = _json_object(post_data)
                 image_url = req_data.get("imageUrl")
+                if (not isinstance(image_url, str) or
+                        not re.fullmatch(r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*", image_url)):
+                    raise SessionError("请提供 PNG、JPEG 或 WebP 格式的截图。")
                 citation = req_data.get("citation", "文献截框")
-                
+
                 conf = get_config()
                 api_base = sanitize_api_base(conf["api_base"])
                 api_key = conf.get("api_key", "").strip()
@@ -531,21 +537,12 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 )
                 
                 with open_model(req, timeout=45) as resp:
-                    resp_data = json.loads(resp.read().decode("utf-8"))
-                    answer = resp_data["choices"][0]["message"]["content"]
-                    
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({"ok": True, "analysis": answer, "model_used": model}, ensure_ascii=False).encode("utf-8"))
-            except Exception as e:
-                print("OCR Formula 异常:", e)
-                diag = analyze_api_exception(e, api_base or "未设置", model or "未指定")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps(diag, ensure_ascii=False).encode("utf-8"))
-            return
+                    answer = completion_text(resp)
+                return self._json({"ok": True, "analysis": answer, "model_used": model})
+            except SessionError:
+                raise
+            except Exception as exc:
+                return self._json(analyze_api_exception(exc, api_base or "未设置", model or "未指定"), 502)
 
         elif parsed.path == "/api/probe/gdb-dump":
             req_data = json.loads(post_data.decode("utf-8")) if post_data else {}
@@ -704,16 +701,16 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                                 "Content-Type": "application/json"
                             }
                         )
-                        with open_model(req, timeout=30) as res:
-                            res_json = json.loads(res.read().decode("utf-8"))
-                            raw_ai_text = res_json["choices"][0]["message"]["content"].strip()
-                            if raw_ai_text.startswith("```"):
-                                raw_ai_text = raw_ai_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-                            try:
-                                outline_items = json.loads(raw_ai_text)
-                                source = "ai"
-                            except ValueError:
-                                return self._json({"ok": False, "error": "模型返回的目录格式无效。"}, 502)
+                        try:
+                            with open_model(req, timeout=30) as res:
+                                raw_ai_text = completion_text(res)
+                        except OSError as exc:
+                            return self._json(analyze_api_exception(exc, api_base, model), 502)
+                        try:
+                            outline_items = evidence.parse_ai_outline(raw_ai_text, total_pages)
+                            source = "ai"
+                        except ValueError:
+                            return self._json({"ok": False, "error": "模型返回的目录格式无效。"}, 502)
                 else:
                     with open(target_path, "r", encoding="utf-8", errors="replace") as f:
                         lines = f.readlines()
@@ -733,7 +730,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     "ok": True, "doc_name": safe_name,
                     "outline": outline_items, "source": source,
                 })
-            except (ValueError, OSError):
+            except (SessionError, ValueError, OSError):
                 raise
             except Exception:
                 return self._json({"ok": False, "error": "目录解析失败，请检查文献格式和模型配置。"}, 500)

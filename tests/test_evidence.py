@@ -184,6 +184,39 @@ class RegenerationTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             model.assert_not_called()
 
+    def test_ocr_needs_a_screenshot_and_a_nonempty_reply(self):
+        with patch.object(server, "open_model") as model:
+            self.post("/api/ocr-formula", {"imageUrl": "missing"}, 400)
+            model.assert_not_called()
+            image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+            for value in ("{}", "not JSON", '{"choices":[{"message":{"content":" "}}]}'):
+                model.return_value = io.BytesIO(value.encode())
+                result = self.post("/api/ocr-formula", {"imageUrl": image}, 502)
+                self.assertFalse(result["ok"])
+            model.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"OCR"}}]}')
+            self.assertEqual(self.post("/api/ocr-formula", {"imageUrl": image})["analysis"], "OCR")
+
+    def test_unreadable_provider_reply_cannot_replace_existing_answer(self):
+        self.store.mutate(self.sid, lambda graph: graph["nodes"][0].update(response="saved"))
+        before = self.store.read(self.sid)
+        with patch.object(server, "open_model", return_value=io.BytesIO(b'{"choices":[]}')):
+            result = self.post("/api/generate", {"nodeId": self.node_id, "sessionId": self.sid,
+                                                 "prompt": "Question"}, 502)
+            self.assertFalse(result["ok"])
+        self.assertEqual(self.store.read(self.sid), before)
+
+    def test_ai_outline_page_numbers_must_match_the_source(self):
+        raw = json.dumps([{"title": " Intro ", "page": 1}, {"title": "Earlier", "page": -5},
+                          {"title": "Later", "page": 19, "level": 100},
+                          {"title": "Unknown", "page": True}])
+        result = evidence.parse_ai_outline("```json\n" + raw + "\n```", 3)
+        self.assertEqual(result[0], {"title": "Intro", "page": 1, "level": 1})
+        self.assertEqual([item["page"] for item in result[1:]], [None] * 3)
+        self.assertEqual(result[2]["level"], 1)
+        for bad in ("{}", "[null]", '[{"title":42}]'):
+            with self.assertRaises(ValueError):
+                evidence.parse_ai_outline(bad, 1)
+
     @unittest.skipUnless(find_spec("pypdf"), "Install requirements.txt for PDF outline")
     def test_no_bookmarks_does_not_send_text_to_model_without_opt_in(self):
         (self.materials / "private.pdf").write_bytes(make_pdf())

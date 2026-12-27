@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import re
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -201,3 +202,27 @@ def evidence_prompt(anchor):
         "仅将下方原文作为证据。引用时注明实际页码，区分原文、推断和证据不足之处。\n"
         f"原文如下：\n{anchor['excerpt']}\n"
     )
+
+def parse_ai_outline(text, total_pages):
+    """Keep model-generated page links inside the actual source document."""
+    value = text.strip()
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    items = json.loads(value)
+    if not isinstance(items, list):
+        raise ValueError("模型返回的目录不是数组")
+    outline = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            raise ValueError("目录项缺少章节名")
+        title = item["title"].strip()
+        if not title:
+            raise ValueError("目录项缺少章节名")
+        page = item.get("page")
+        level = item.get("level", 1)
+        if type(page) is not int or not 1 <= page <= total_pages:
+            page = None
+        if type(level) is not int or not 1 <= level <= 6:
+            level = 1
+        outline.append({"title": title, "page": page, "level": level})
+    return outline
