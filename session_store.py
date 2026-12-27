@@ -136,12 +136,12 @@ class SessionStore:
         self._counts = {}
 
     def initialize(self):
-        """Import once. Publish the index last so an interrupted import can resume."""
+        """Import once, publishing the index last. Report unindexed files for manual recovery."""
         with self._lock:
             self.directory.mkdir(exist_ok=True, parents=True)
             if self.index.exists():
-                _index_at(self.index)
-                return
+                idx = _index_at(self.index)
+                return self._unregistered(self.directory, {entry["id"] for entry in idx["sessions"]})
             old = self.legacy_root
             src = old / "sessions" if old else None
             idx = _index_at(src / "index.json") if src and (src / "index.json").exists() else None
@@ -175,14 +175,19 @@ class SessionStore:
                     (n["title"] for n in graph["nodes"] if n.get("title")), "新研究课题")
                 idx = {"activeId": sid, "sessions": [self._metadata(sid, title, graph)]}
             atomic_write_json(self.index, idx)
+            return []
 
     @staticmethod
-    def _check_import_files(directory, expected):
-        for path in directory.iterdir():
-            if path.name.startswith("session_") and path.suffix == ".json" and path.stem not in expected:
-                raise SessionError(
-                    f"{directory} 缺少 index.json，但仍有课题文件。请先备份该目录，再恢复对应索引。", 500
-                )
+    def _unregistered(directory, expected):
+        return sorted(path.name for path in directory.glob("session_*.json")
+                      if path.stem not in expected and path.is_file() and not path.is_symlink())
+
+    @classmethod
+    def _check_import_files(cls, directory, expected):
+        if cls._unregistered(directory, expected):
+            raise SessionError(
+                f"{directory} 缺少 index.json，但仍有课题文件。请先备份该目录，再恢复对应索引。", 500
+            )
 
     def _seed(self, sid, graph):
         dest = _session_path(self.directory, sid)

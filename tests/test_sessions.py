@@ -42,6 +42,19 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.read(None)[1]["project"], "研究")
         self.assertEqual(self.store.index.stat().st_mtime_ns, before)
 
+    def test_interrupted_membership_change_is_reported_without_reviving_the_file(self):
+        self.assertEqual(self.store.initialize(), [])
+        index = self.store.index.read_bytes()
+        sid = self.store.create("未登记")["activeId"]
+        path = self.store.directory / (sid + ".json")
+        saved = path.read_bytes()
+        self.store.index.write_bytes(index)
+        self.assertEqual(self.store.initialize(), [path.name])
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(self.store.index.read_bytes(), index)
+        with self.assertRaises(SessionError):
+            self.store.read(sid)
+
     def test_missing_index_does_not_hide_new_sessions_by_reimporting_examples(self):
         legacy = SessionStore(self.root / "sessions")
         legacy.initialize()

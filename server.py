@@ -133,7 +133,7 @@ def get_config():
 
 
 def init_sessions_storage():
-    SESSIONS.initialize()
+    return SESSIONS.initialize()
 
 
 def _session_query(parsed):
@@ -766,10 +766,13 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
 def run_server():
     with workspace_lock(DATA_DIR):
         MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
-        init_sessions_storage()
+        unregistered = init_sessions_storage()
         with ThreadingHTTPServer(("127.0.0.1", PORT), ThoughtDAGHandler) as httpd:
             print(f"AxiomFlow 已启动 http://127.0.0.1:{httpd.server_port}", flush=True)
             print(f"课题目录 {SESSIONS.directory}", flush=True)
+            if unregistered:
+                print(f"发现 {len(unregistered)} 个未登记课题文件，可能来自中断的创建或删除。"
+                      "请先备份课题目录，核对 index.json，按需使用“恢复副本”。", flush=True)
             try:
                 httpd.serve_forever()
             except KeyboardInterrupt:
