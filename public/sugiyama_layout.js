@@ -2,9 +2,11 @@
  * AxiomFlow Sugiyama / Topological Rank Auto-Layout Algorithm
  * 依据科研因果逻辑实现有向无环图分层、重心启发式连线交叉最小化与包围盒防重叠排布
  */
+import { buildDag } from './dag.js';
 
 export function calculateSugiyamaLayout(nodes, edges, options = {}) {
-  if (!nodes || nodes.length === 0) return { positions: {}, bounds: { width: 0, height: 0 } };
+  const { incoming, outgoing, order } = buildDag(nodes, edges);
+  if (!nodes.length) return { positions: {}, bounds: { width: 0, height: 0 } };
 
   const {
     nodeWidth = 360,
@@ -12,32 +14,22 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     vGap = 36,
     startX = 60,
     startY = 60,
-    domHeightsMap = {}
+    domHeightsMap = {},
+    domWidthsMap = {}
   } = options;
 
-  const nodeMap = new Map();
-  nodes.forEach(n => nodeMap.set(n.id, { ...n }));
+  // 一次读取卡片尺寸，供排序、列宽和最终坐标共同使用。
+  const sizes = new Map();
+  for (const node of nodes) {
+    const defaultW = ['source_code', 'hardware_probe'].includes(node.kind) ? 440 : nodeWidth;
+    const defaultH = node.kind === 'material' ? 200 : 260;
+    sizes.set(node.id, {
+      width: Number(domWidthsMap[node.id]) || Number(node.width) || defaultW,
+      height: Math.max(160, Number(domHeightsMap[node.id]) || defaultH)
+    });
+  }
 
-  // 1. 构建邻接图与入度/出度统计
-  const adj = new Map();
-  const revAdj = new Map();
-  const inDegree = new Map();
-
-  nodes.forEach(n => {
-    adj.set(n.id, []);
-    revAdj.set(n.id, []);
-    inDegree.set(n.id, 0);
-  });
-
-  edges.forEach(e => {
-    if (nodeMap.has(e.source) && nodeMap.has(e.target)) {
-      adj.get(e.source).push(e.target);
-      revAdj.get(e.target).push(e.source);
-      inDegree.set(e.target, (inDegree.get(e.target) || 0) + 1);
-    }
-  });
-
-  // 2. 层级分配 (Layer Assignment / Rank Calculation)
+  // 层级分配 (Layer Assignment / Rank Calculation)
   const ranks = new Map();
   const isGrounding = n => n.kind === 'material' || n.kind === 'source_code' || n.kind === 'hardware_probe' || n.id.startsWith('n_mat') || n.id.startsWith('n_snip') || n.id.startsWith('n_code') || n.id.startsWith('n_probe');
   const hasGrounding = nodes.some(isGrounding);
@@ -54,27 +46,11 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     }
   });
 
-  // 拓扑最长路径松弛 (迭代传递约束: rank(target) >= rank(source) + 1)
-  let changed = true;
-  let iterations = 0;
-  const maxIterations = nodes.length + 5;
-
-  while (changed && iterations < maxIterations) {
-    changed = false;
-    iterations++;
-
-    edges.forEach(e => {
-      const u = e.source;
-      const v = e.target;
-      if (nodeMap.has(u) && nodeMap.has(v)) {
-        const uRank = ranks.get(u) || 0;
-        const vRank = ranks.get(v) || 0;
-        if (vRank <= uRank) {
-          ranks.set(v, uRank + 1);
-          changed = true;
-        }
-      }
-    });
+  // 拓扑序确保每个前驱已确定层级，无需反复遍历全部连线。
+  for (const source of order) {
+    for (const { target } of outgoing.get(source)) {
+      ranks.set(target, Math.max(ranks.get(target), ranks.get(source) + 1));
+    }
   }
 
   // 3. 将节点归类到对应层级桶
@@ -104,34 +80,28 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
   const tempYMap = new Map();
   sortedLayerKeys.forEach(layerIdx => {
     const layerNodes = layerBuckets.get(layerIdx);
-    if (layerIdx > 0) {
-      layerNodes.sort((a, b) => {
-        const aParents = revAdj.get(a.id) || [];
-        const bParents = revAdj.get(b.id) || [];
-
-        const aCenter = aParents.length > 0
-          ? aParents.reduce((sum, pid) => sum + (tempYMap.get(pid) || 0), 0) / aParents.length
-          : (a.y || 0);
-
-        const bCenter = bParents.length > 0
-          ? bParents.reduce((sum, pid) => sum + (tempYMap.get(pid) || 0), 0) / bParents.length
-          : (b.y || 0);
-
-        return aCenter - bCenter;
-      });
+    if (layerIdx > 0 && layerNodes.length > 1) {
+      const centers = new Map();
+      for (const node of layerNodes) {
+        const parents = incoming.get(node.id);
+        const center = parents.length
+          ? parents.reduce((sum, e) => sum + tempYMap.get(e.source), 0) / parents.length
+          : (node.y || 0);
+        centers.set(node.id, center);
+      }
+      layerNodes.sort((a, b) => centers.get(a.id) - centers.get(b.id));
     }
 
     // 记录本层基准 Y 供下一层计算重心
     let currY = startY;
     layerNodes.forEach(n => {
-      const h = Math.max(160, domHeightsMap[n.id] || (n.kind === 'material' ? 200 : 260));
+      const h = sizes.get(n.id).height;
       tempYMap.set(n.id, currY + h / 2);
       currY += h + vGap;
     });
   });
 
   // 5. 坐标精准赋值与包围盒计算（动态列宽累加，彻底规避宽卡片与后续列重叠）
-  const domWidthsMap = options.domWidthsMap || {};
   const columnWidths = new Map();
   const columnHeights = new Map();
   let maxColumnHeight = 0;
@@ -141,10 +111,8 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     let maxW = nodeWidth;
     let totalHeight = 0;
     layerNodes.forEach(n => {
-      const defaultW = (n.kind === 'source_code' || n.kind === 'hardware_probe') ? 440 : nodeWidth;
-      const w = domWidthsMap[n.id] || n.width || defaultW;
-      if (w > maxW) maxW = w;
-      const h = Math.max(160, domHeightsMap[n.id] || (n.kind === 'material' ? 200 : 260));
+      const { width, height: h } = sizes.get(n.id);
+      maxW = Math.max(maxW, width);
       totalHeight += h + vGap;
     });
     columnWidths.set(colIndex, maxW);
@@ -162,14 +130,13 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     accumulatedX += colW + hGap;
   });
 
-  const positions = {};
+  const positions = Object.create(null);
   let maxX = startX;
   let maxY = startY;
 
   sortedLayerKeys.forEach((layerIdx, colIndex) => {
     const layerNodes = layerBuckets.get(layerIdx);
     const colX = columnXMap.get(colIndex);
-    const colW = columnWidths.get(colIndex) || nodeWidth;
     const colHeight = columnHeights.get(colIndex) || 0;
     
     // 微调纵向对齐（居中或自顶向下平滑分布）
@@ -179,9 +146,7 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     }
 
     layerNodes.forEach(n => {
-      const defaultW = (n.kind === 'source_code' || n.kind === 'hardware_probe') ? 440 : nodeWidth;
-      const w = domWidthsMap[n.id] || n.width || defaultW;
-      const h = Math.max(160, domHeightsMap[n.id] || (n.kind === 'material' ? 200 : 260));
+      const { width: w, height: h } = sizes.get(n.id);
       positions[n.id] = {
         x: Math.round(colX),
         y: Math.round(currY),
@@ -199,9 +164,9 @@ export function calculateSugiyamaLayout(nodes, edges, options = {}) {
     bounds: {
       minX: startX,
       minY: startY,
-      maxX: maxX + startX,
-      maxY: maxY + startY,
-      width: maxX - startX + nodeWidth,
+      maxX,
+      maxY,
+      width: maxX - startX,
       height: maxY - startY
     }
   };

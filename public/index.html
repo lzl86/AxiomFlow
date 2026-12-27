@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <title>AxiomFlow · Scientific Reasoning & Grounding Engine</title>
   <link rel="stylesheet" href="./vendor/katex/katex.min.css">
   <link rel="stylesheet" href="./vendor/pdfjs/pdf_viewer.min.css">
@@ -10,6 +11,7 @@
   <script src="./vendor/katex/katex.min.js"></script>
   <script src="./vendor/katex/auto-render.min.js"></script>
   <script src="./marked.min.js"></script>
+  <script src="./vendor/dompurify/purify.min.js"></script>
   <script src="./vendor/pdfjs/pdf.min.js"></script>
 </head>
 <body>
@@ -387,7 +389,7 @@ void eval(char *cmdline) {
 
   <!-- 模型与接口设置弹窗 -->
   <div id="settings-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal-card" style="width: 560px; max-width: 95vw;">
+    <div class="modal-card" style="width: 560px; max-width: 95vw; max-height: 94vh;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
           <span style="font-size: 11px; font-weight: 700; color: #818cf8;">[配置]</span>
@@ -399,7 +401,7 @@ void eval(char *cmdline) {
         <button id="btn-close-settings" class="modal-close-btn">✕</button>
       </div>
 
-      <div class="modal-body" style="padding: 16px 20px;">
+      <div class="modal-body" style="padding: 16px 20px; overflow: auto;">
         <!-- 快捷服务商预设 -->
         <div style="margin-bottom: 12px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -444,19 +446,28 @@ void eval(char *cmdline) {
 
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
           <div>
-            <label style="font-size: 12px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">接口基址 (API Base)</label>
+            <label for="cfg-api-base" style="font-size: 12px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">接口基址 (API Base)</label>
             <input id="cfg-api-base" type="text" class="inquiry-textarea" style="height: 38px; resize: none; font-size: 12px;" value="https://api.siliconflow.cn/v1" placeholder="例如: https://api.yourproxy.com/v1">
           </div>
           <div>
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-              <label style="font-size: 12px; font-weight: 600; color: #94a3b8;">API 密钥 (API Key)</label>
-              <span id="cfg-key-status" style="font-size: 10.5px; color: #10b981;">本地私密记忆</span>
+              <label for="cfg-api-key" style="font-size: 12px; font-weight: 600; color: #94a3b8;">API 密钥 (API Key)</label>
+              <span id="cfg-key-status" aria-live="polite" style="font-size: 10.5px;"></span>
             </div>
             <div style="position: relative; display: flex; align-items: center;">
-              <input id="cfg-api-key" type="password" class="inquiry-textarea" style="height: 38px; resize: none; font-size: 12px; padding-right: 36px;" placeholder="粘贴以 sk- 开头的密钥...">
+              <input id="cfg-api-key" type="password" class="inquiry-textarea" autocomplete="off" spellcheck="false" style="height: 38px; resize: none; font-size: 12px; padding-right: 36px;" placeholder="可选，按接口地址独立保存">
               <button type="button" id="btn-toggle-key-visibility" title="显示/隐藏明文密钥" style="position: absolute; right: 6px; background: none; border: none; cursor: pointer; color: #94a3b8; font-size: 13px; padding: 4px;">显</button>
             </div>
           </div>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; margin: -4px 0 12px; color: var(--text-secondary);">
+          <span>密钥按接口地址保存在本机 config.json 中</span>
+          <label id="cfg-clear-key-label" hidden><input id="cfg-clear-key" type="checkbox">保存时移除此密钥</label>
+        </div>
+        <div id="cfg-legacy-notice" hidden style="font-size: 12px; margin-bottom: 12px; color: var(--text-secondary);">
+          检测到旧版浏览器密钥缓存。请先确认已有备份，新版不会自动使用这些密钥。
+          <button type="button" id="cfg-delete-legacy" class="btn">清除旧缓存</button>
         </div>
 
         <!-- 推理模型选择 -->

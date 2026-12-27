@@ -1,16 +1,22 @@
+import { GraphSession, requestJson } from './workspace.js';
 import { partitionContext, compilePrompt } from './context_compiler.js';
 import { calculateSugiyamaLayout } from './sugiyama_layout.js';
+import { renderSafeMarkdown } from './markdown.js';
+import { buildDag, DagError, planConnection, focusedNodeIds } from './dag.js';
 
 // 全局数据状态
 let graph = { nodes: [], edges: [] };
-let currentSessionId = 'session_default';
+let currentSessionId = null;
 let sessionsList = [];
 let selectedNodeId = null;
 let activeTab = 'inspector';
-let lastMtime = 0;
+let workspace = null;
+let switching = false;
+const generating = new Set();
+const generationKey = id => JSON.stringify([currentSessionId, id]);
 let currentConfig = {
   api_base: "http://127.0.0.1:8046/v1",
-  api_key: "",
+  configured_bases: [],
   model: "deepseek-ai/DeepSeek-V4-Pro",
   vision_model: "Qwen/Qwen2.5-VL-72B-Instruct",
   temperature: 0.3
@@ -42,39 +48,32 @@ let connectingSourceId = null;
 let tempMousePos = { x: 0, y: 0 };
 let unpluggingState = null; // 下游断线/拔除临时交互状态
 
-// 拓扑图历史快照栈 (为连线剪除与节点调整提供 Ctrl+Z 毫秒级复原，杜绝突兀弹窗)
+// 撤销只恢复连线，保留之后修改的问题、答案和位置，也避免重复复制大图像。
 const graphHistory = [];
 const MAX_GRAPH_HISTORY = 30;
 
 function pushGraphHistory() {
-  try {
-    graphHistory.push(JSON.stringify({
-      nodes: graph.nodes,
-      edges: graph.edges
-    }));
-    if (graphHistory.length > MAX_GRAPH_HISTORY) graphHistory.shift();
-  } catch (e) {
-    console.warn('保存历史快照失败:', e);
-  }
+  graphHistory.push({ sessionId: currentSessionId, edges: structuredClone(graph.edges) });
+  if (graphHistory.length > MAX_GRAPH_HISTORY) graphHistory.shift();
 }
 
 function undoGraph() {
-  if (graphHistory.length === 0) {
-    showToastNotification("已是最初状态，无更多可撤销操作");
+  if (switching || !workspace) return;
+  const snapshot = graphHistory.pop();
+  if (!snapshot || snapshot.sessionId !== currentSessionId) {
+    showToastNotification("当前课题没有可撤销的连线操作");
     return;
   }
-  const snapshotJson = graphHistory.pop();
   try {
-    const snapshot = JSON.parse(snapshotJson);
-    graph.nodes = snapshot.nodes || [];
-    graph.edges = snapshot.edges || [];
+    buildDag(graph.nodes, snapshot.edges);
+    graph.edges = snapshot.edges;
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
     if (selectedNodeId) updateContextInspector();
-    showToastNotification("↩️ 已成功撤销上一步操作 (连线与拓扑已复原)");
+    showToastNotification("已撤销上一步连线操作");
   } catch (err) {
-    console.error('撤销失败:', err);
+    showDagError(err);
   }
 }
 
@@ -137,8 +136,9 @@ async function init() {
   initReaderAnnotationSystem();
   updateZoomIndicator();
   await loadConfig();
-  await loadSessions();
-  await loadGraph();
+  const sessions = await requestJson('/api/sessions');
+  sessionsList = sessions.sessions;
+  activateWorkspace(await GraphSession.open(sessions.activeId, acceptWorkspaceUpdate));
   renderNodes();
   requestAnimationFrame(() => renderEdges());
   startVersionPolling();
@@ -179,95 +179,147 @@ function applyTheme(theme) {
 async function loadConfig() {
   try {
     const res = await fetch('/api/config');
-    currentConfig = await res.json();
+    const config = await res.json();
+    if (!res.ok) throw new Error(config.error || '读取配置失败');
+    currentConfig = config;
     updateStatus(formatModelStatusText(currentConfig));
     const inquiryModelEl = document.getElementById('inquiry-model-name');
     if (inquiryModelEl) inquiryModelEl.innerText = currentConfig.model;
   } catch (e) {
+    updateStatus("加载配置失败，" + e.message);
     console.warn("加载配置失败:", e);
   }
 }
 
 // 从后端加载指定课题图谱
-async function loadGraph() {
-  try {
-    const res = await fetch(`/api/graph?sessionId=${encodeURIComponent(currentSessionId)}`);
-    graph = await res.json();
-    if (!graph.nodes) graph.nodes = [];
-    if (!graph.edges) graph.edges = [];
-    if (!graph.annotations) graph.annotations = [];
-    updateReaderAnnotationCount();
-  } catch (err) {
-    console.error('加载图谱失败:', err);
-  }
-}
-
-// 保存图谱到当前课题
-async function saveGraph() {
-  try {
-    const res = await fetch(`/api/graph?sessionId=${encodeURIComponent(currentSessionId)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(graph)
-    });
-    const data = await res.json();
-    if (data.mtime) lastMtime = data.mtime;
-  } catch (err) {
-    console.error('保存图谱失败:', err);
-  }
-}
-
-// 防抖自动存盘（用于文本输入即时联动）
-let saveTimer = null;
-function debouncedSave() {
+function activateWorkspace(next) {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    saveGraph();
-  }, 350);
+  clearTimeout(noteDebounceTimer);
+  clearTimeout(breakpointSaveTimer);
+  clearTimeout(resumeBannerTimer);
+  graphHistory.length = 0;
+  document.getElementById('axiom-toast')?.remove();
+  document.getElementById('save-error')?.remove();
+  closeNoteBubble();
+  closePortPopover();
+  pendingAnnotationSelection = null;
+  inquiryParentNode = null;
+  neighborhoodActiveContext = null;
+  inquiryModal.style.display = 'none';
+  currentPdfUserScale = null;
+  lastSavedPdfScrollTop = 0;
+  selectedNodeId = null;
+  workspace = next;
+  graph = next.graph;
+  currentSessionId = next.id;
+  updateCurrentSessionBadge();
+  renderSessionsList();
+  updateContextInspector();
 }
 
-// 轮询检查后端变动 (保护用户交互状态，绝不在拖拽/输入时强行刷掉 DOM)
+function acceptWorkspaceUpdate(session) {
+  if (session !== workspace) return;
+  const oldIds = new Set(graph.nodes.map(n => n.id));
+  const previousDoc = graph.activeDoc?.url;
+  graph = session.graph;
+  // Snapshots containing old server responses cannot safely be replayed.
+  graphHistory.length = 0;
+  if (!graph.nodes.some(n => n.id === selectedNodeId)) selectedNodeId = null;
+  renderNodes();
+  requestAnimationFrame(() => renderEdges());
+  if (!document.activeElement?.closest('#inspector-content input, #inspector-content textarea')) {
+    updateContextInspector();
+  }
+  if (previousDoc !== graph.activeDoc?.url) {
+    restoreSessionActiveDoc();
+  } else {
+    updateReaderAnnotationCount();
+    renderAllVisibleAnnotations();
+    renderAnnotationsSidebar();
+  }
+  loadSessionsListOnly();
+  for (const node of graph.nodes) {
+    if (node.kind !== 'hardware_probe' || oldIds.has(node.id)) continue;
+    const el = nodesContainer.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`);
+    el?.classList.add('probe-halo');
+    setTimeout(() => el?.classList.remove('probe-halo'), 3600);
+    updateStatus(`检测到外部 GDB 硬件探针入图: ${node.title || node.id}`);
+  }
+}
+
+function showSaveError(message) {
+  let banner = document.getElementById('save-error');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'save-error';
+    banner.setAttribute('role', 'alert');
+    banner.innerHTML = '<span></span><button class="btn">重试保存</button><button class="btn">导出副本</button>';
+    const [retry, download] = banner.querySelectorAll('button');
+    retry.onclick = () => saveGraph();
+    download.onclick = () => {
+      const file = new Blob([JSON.stringify(graph, null, 2)], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.download = `${currentSessionId}-backup.json`;
+      link.href = URL.createObjectURL(file);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    };
+    document.body.appendChild(banner);
+  }
+  banner.querySelector('span').textContent = `未保存 · ${message}`;
+}
+
+let saveTimer = null;
+async function saveGraph(markDirty = true) {
+  const session = workspace;
+  if (!session) return false;
+  clearTimeout(saveTimer);
+  if (markDirty) session.dirty = true;
+  try {
+    await session.flush();
+    if (workspace !== session) return false;
+    document.getElementById('save-error')?.remove();
+    return true;
+  } catch (error) {
+    if (workspace === session) showSaveError(error.message);
+    return false;
+  }
+}
+
+function debouncedSave() {
+  if (!workspace) return;
+  workspace.dirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => saveGraph(false), 350);
+}
+
+window.addEventListener('beforeunload', event => {
+  if (workspace?.dirty) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+
 function startVersionPolling() {
+  let polling = false;
   setInterval(async () => {
+    const session = workspace;
+    const canRefresh = () => session === workspace && !switching && !session.dirty && !session.pending &&
+      !draggingNodeId && !isPanning && !connectingSourceId && !unpluggingState &&
+      !document.activeElement?.matches('input, textarea, [contenteditable=true]');
+    if (polling || !session || !canRefresh() || document.hidden) return;
+    polling = true;
     try {
-      if (draggingNodeId || isPanning || connectingSourceId) return;
-      const activeEl = document.activeElement;
-      if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
-
-      const res = await fetch(`/api/version?sessionId=${encodeURIComponent(currentSessionId)}`);
-      const data = await res.json();
-      if (lastMtime && data.mtime > lastMtime) {
-        lastMtime = data.mtime;
-        const oldNodeIds = new Set(graph.nodes.map(n => n.id));
-        const resG = await fetch(`/api/graph?sessionId=${encodeURIComponent(currentSessionId)}`);
-        const newGraph = await resG.json();
-        graph = newGraph;
-        renderNodes();
-        requestAnimationFrame(() => renderEdges());
-        if (selectedNodeId) updateContextInspector();
-        loadSessionsListOnly();
-
-        // 为新引入的硬件探针或源码实证注入 1.5 秒科技感光晕脉冲
-        const newProbes = graph.nodes.filter(n => !oldNodeIds.has(n.id) && n.kind === 'hardware_probe');
-        if (newProbes.length > 0) {
-          setTimeout(() => {
-            newProbes.forEach(np => {
-              const el = document.querySelector(`.node[data-id="${np.id}"]`);
-              if (el) {
-                el.classList.add('probe-halo');
-                setTimeout(() => el.classList.remove('probe-halo'), 3600);
-              }
-            });
-            updateStatus(`检测到外部 GDB 硬件探针入图: ${newProbes[0].title || newProbes[0].id}`);
-          }, 80);
-        }
-      } else if (!lastMtime) {
-        lastMtime = data.mtime;
+      const data = await requestJson(`/api/version?sessionId=${encodeURIComponent(session.id)}`);
+      if (canRefresh() && session.tag !== `"${data.revision}"`) await session.refresh(canRefresh);
+    } catch (error) {
+      if (session === workspace && error.status === 404) {
+        updateStatus('课题已在其他窗口删除，请切换课题。');
       }
-    } catch (e) {
-      // 忽略轮询网络抖动
+    } finally {
+      polling = false;
     }
-  }, 800);
+  }, 1200);
 }
 
 // 屏幕坐标转画布世界坐标（消除顶部 54px 导航栏与缩放偏移）
@@ -280,48 +332,41 @@ function screenToWorld(clientX, clientY) {
   };
 }
 
-// 获取端口精准数学中心
+// 用当前 DOM 位置连接端口，自动布局动画期间也能跟随卡片。
+const nodeElements = new Map();
+const edgePaths = new Map();
+
 function getPortCenter(nodeId, isOut) {
-  const node = graph.nodes.find(n => n.id === nodeId);
-  if (!node) return { x: 0, y: 0 };
-
-  const nodeEl = document.querySelector(`.node[data-id="${nodeId}"]`);
-  if (!nodeEl) {
-    return {
-      x: node.x + (isOut ? 360 : 0),
-      y: node.y + 100
-    };
-  }
-
-  const portEl = nodeEl.querySelector(isOut ? '.port.out' : '.port.in');
-  if (!portEl) {
-    return {
-      x: node.x + (isOut ? nodeEl.offsetWidth : 0),
-      y: node.y + nodeEl.offsetHeight / 2
-    };
-  }
-
+  const el = nodeElements.get(nodeId);
+  if (!el) return { x: 0, y: 0 };
   return {
-    x: node.x + portEl.offsetLeft + portEl.offsetWidth / 2,
-    y: node.y + portEl.offsetTop + portEl.offsetHeight / 2
+    x: el.offsetLeft + (isOut ? el.offsetWidth : 0),
+    y: el.offsetTop + el.offsetHeight / 2
   };
 }
 
-// 渲染节点
 function renderNodes() {
   world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
   nodesContainer.innerHTML = '';
-
+  nodeElements.clear();
+  const counts = incomingCounts();
   graph.nodes.forEach(node => {
-    const el = createNodeElement(node);
+    const el = createNodeElement(node, counts.get(node.id) || 0);
+    nodeElements.set(node.id, el);
     nodesContainer.appendChild(el);
   });
 }
 
+function incomingCounts() {
+  const counts = new Map();
+  for (const { target } of graph.edges) counts.set(target, (counts.get(target) || 0) + 1);
+  return counts;
+}
+
 // 创建单个节点 DOM
-function createNodeElement(node) {
+function createNodeElement(node, incomingCount) {
   const div = document.createElement('div');
-  const isGenerating = node.status === 'generating';
+  const isGenerating = generating.has(generationKey(node.id));
   div.className = `node ${node.kind} ${node.id === selectedNodeId ? 'selected' : ''} ${node.status === 'pending' ? 'pending' : ''} ${isGenerating ? 'generating' : ''}`;
   div.style.left = `${node.x}px`;
   div.style.top = `${node.y}px`;
@@ -348,17 +393,13 @@ function createNodeElement(node) {
     statusBadge = `<span style="color: #f59e0b; font-size: 11px;">待生成</span>`;
   }
 
-  const incomingCount = (graph.edges || []).filter(e => e.target === node.id).length;
   const inPortTitle = incomingCount > 0
     ? `流入依赖 (${incomingCount} 条) · 点击管理断线，或按住向左拖出以拔除连线`
     : `上下文流入 (在此释放连线)`;
   const inPortClass = incomingCount > 0 ? 'port in has-incoming' : 'port in';
 
-  const anchorBadgeHtml = node.source_anchor ? `
-    <div class="node-source-anchor-badge" onclick="window.jumpToNodeSourceAnchor('${node.id}', event)" title="点击直达文献原文物理页码并高亮切片">
-      [${node.source_anchor.doc_name ? escapeHtml(node.source_anchor.doc_name).slice(0, 14) + '... · ' : ''}P.${node.source_anchor.page_range ? (node.source_anchor.page_range[0] + '-' + node.source_anchor.page_range[1]) : (node.source_anchor.target_page || '')} · 跳转查阅]
-    </div>
-  ` : '';
+  const anchorBadgeHtml = node.source_anchor
+    ? '<button type="button" class="node-source-anchor-badge"></button>' : '';
 
   div.innerHTML = `
     <div class="${inPortClass}" data-port="in" data-node="${node.id}" title="${inPortTitle}"></div>
@@ -415,6 +456,15 @@ function createNodeElement(node) {
       <div class="node-resize-handle" title="拖拽调整卡片宽度"></div>
     </div>
   `;
+
+  const anchorBadge = div.querySelector('.node-source-anchor-badge');
+  if (anchorBadge && node.source_anchor) {
+    const name = String(node.source_anchor.doc_name || '文献');
+    const shortName = name.length > 14 ? name.slice(0, 14) + '…' : name;
+    anchorBadge.textContent = `${shortName} · ${evidencePages(node.source_anchor)} · 跳转查阅`;
+    anchorBadge.title = `查看《${name}》原文`;
+    anchorBadge.onclick = event => window.jumpToNodeSourceAnchor(node.id, event);
+  }
 
   // 单击选中（若点击的是问题文本，自动聚焦右侧输入框）
   div.addEventListener('click', (e) => {
@@ -544,6 +594,7 @@ function calculateBezierPath(sx, sy, tx, ty) {
 
 // 渲染 SVG 连线 (结构变动时调用)
 function renderEdges() {
+  edgePaths.clear();
   svgEdges.innerHTML = `
     <defs>
       <marker id="arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -560,9 +611,7 @@ function renderEdges() {
   `;
 
   (graph.edges || []).forEach(edge => {
-    const sourceNode = graph.nodes.find(n => n.id === edge.source);
-    const targetNode = graph.nodes.find(n => n.id === edge.target);
-    if (!sourceNode || !targetNode) return;
+    if (!nodeElements.has(edge.source) || !nodeElements.has(edge.target)) return;
 
     const start = getPortCenter(edge.source, true);
     const end = getPortCenter(edge.target, false);
@@ -600,14 +649,17 @@ function renderEdges() {
       const tNode = graph.nodes.find(n => n.id === edge.target);
       const sTitle = sNode ? (sNode.title || sNode.id) : edge.source;
       const tTitle = tNode ? (tNode.title || tNode.id) : edge.target;
+      pushGraphHistory();
       deleteEdge(edge.id);
       showToastNotification(`已剪断依赖：<strong>${escapeHtml(sTitle)}</strong> ➔ <strong>${escapeHtml(tTitle)}</strong>`, () => {
         undoGraph();
       });
     });
 
-    svgEdges.appendChild(hitPath);
+    edgePaths.set(edge.id, { hitPath, path });
+    // Keep the transparent hit area above the visible stroke, including its center.
     svgEdges.appendChild(path);
+    svgEdges.appendChild(hitPath);
   });
 
   if (connectingSourceId) {
@@ -618,13 +670,9 @@ function renderEdges() {
   }
 
   // 同步刷新各节点流入端口的连线状态与提示
-  const targetCounts = {};
-  (graph.edges || []).forEach(e => {
-    targetCounts[e.target] = (targetCounts[e.target] || 0) + 1;
-  });
+  const targetCounts = incomingCounts();
   document.querySelectorAll('.port.in').forEach(p => {
-    const nid = p.dataset.node;
-    const count = targetCounts[nid] || 0;
+    const count = targetCounts.get(p.dataset.node) || 0;
     if (count > 0) {
       p.classList.add('has-incoming');
       p.title = `流入依赖 (${count} 条) · 点击管理断线，或按住向左拖出以拔除连线`;
@@ -640,23 +688,17 @@ function renderEdges() {
   }
 }
 
-// 增量高效更新关联连线 (拖拽节点时 0 DOM 销毁，纯属性赋值，极速 120Hz 丝滑)
-function updateConnectedEdges(nodeId) {
-  if (!graph.edges || graph.edges.length === 0) return;
-
-  for (let i = 0; i < graph.edges.length; i++) {
-    const edge = graph.edges[i];
-    if (edge.source === nodeId || edge.target === nodeId) {
-      const start = getPortCenter(edge.source, true);
-      const end = getPortCenter(edge.target, false);
-      const pathD = calculateBezierPath(start.x, start.y, end.x, end.y);
-
-      const hitPath = svgEdges.querySelector(`.edge-hitarea[data-edge-id="${edge.id}"]`);
-      if (hitPath) hitPath.setAttribute("d", pathD);
-
-      const path = svgEdges.querySelector(`.edge-path[data-edge-id="${edge.id}"]`);
-      if (path) path.setAttribute("d", pathD);
-    }
+// 拖拽时只更新相邻连线，布局动画时复用 SVG 路径。
+function updateConnectedEdges(nodeId = null) {
+  for (const edge of graph.edges) {
+    if (nodeId && edge.source !== nodeId && edge.target !== nodeId) continue;
+    const paths = edgePaths.get(edge.id);
+    if (!paths) continue;
+    const start = getPortCenter(edge.source, true);
+    const end = getPortCenter(edge.target, false);
+    const pathD = calculateBezierPath(start.x, start.y, end.x, end.y);
+    paths.hitPath.setAttribute('d', pathD);
+    paths.path.setAttribute('d', pathD);
   }
 }
 
@@ -719,33 +761,7 @@ function applyTopologyFocus(nodeId) {
     return;
   }
 
-  // 广度优先搜索：计算上游因果链路与下游依赖链路
-  const upstream = new Set();
-  const downstream = new Set();
-
-  const queueUp = [nodeId];
-  while (queueUp.length > 0) {
-    const curr = queueUp.shift();
-    (graph.edges || []).forEach(e => {
-      if (e.target === curr && !upstream.has(e.source) && e.source !== nodeId) {
-        upstream.add(e.source);
-        queueUp.push(e.source);
-      }
-    });
-  }
-
-  const queueDown = [nodeId];
-  while (queueDown.length > 0) {
-    const curr = queueDown.shift();
-    (graph.edges || []).forEach(e => {
-      if (e.source === curr && !downstream.has(e.target) && e.target !== nodeId) {
-        downstream.add(e.target);
-        queueDown.push(e.target);
-      }
-    });
-  }
-
-  const focusedNodes = new Set([nodeId, ...upstream, ...downstream]);
+  const focusedNodes = focusedNodeIds(nodeId, graph.edges);
 
   document.querySelectorAll('.node').forEach(el => {
     const nid = el.dataset.id;
@@ -782,6 +798,58 @@ function selectNode(id) {
   updateContextInspector();
 }
 
+// 带自动连线的新节点也要先整体校验，避免保留指向已删除父节点的边。
+function appendGraphNode(node, edge = null) {
+  const nodes = [...graph.nodes, node];
+  const edges = edge ? [...graph.edges, edge] : graph.edges;
+  try {
+    buildDag(nodes, edges);
+  } catch (error) {
+    showDagError(error);
+    return false;
+  }
+  graph.nodes = nodes;
+  graph.edges = edges;
+  return true;
+}
+
+function applyConnection(edge, previous = null) {
+  let next;
+  try {
+    next = planConnection(graph.nodes, graph.edges, edge, previous);
+  } catch (error) {
+    showDagError(error);
+    return;
+  }
+  pushGraphHistory();
+  graph.edges = next;
+  saveGraph();
+  renderEdges();
+  if (selectedNodeId) updateContextInspector();
+  if (previous) showToastNotification('连线已改接', undoGraph);
+  else updateStatus(`已建立连线: ${edge.source} → ${edge.target}`);
+}
+
+// 旧图谱只提示错误；由用户决定剪断哪条边。
+function showDagError(error, container = null) {
+  if (!(error instanceof DagError)) throw error;
+  if (!container) {
+    showToastNotification(escapeHtml(error.message));
+    return;
+  }
+  container.textContent = `${error.message}。请修复图谱后再生成解答。`;
+  const edge = error.edge;
+  if (!edge || graph.edges.filter(e => e.id === edge.id).length !== 1) return;
+  const title = id => graph.nodes.find(n => n.id === id)?.title || id;
+  const button = document.createElement('button');
+  button.className = 'btn';
+  button.textContent = `剪断连线：${title(edge.source)} → ${title(edge.target)}`;
+  button.onclick = () => {
+    if (graph.edges.includes(edge)) deleteEdge(edge.id);
+  };
+  container.appendChild(button);
+}
+
 // 更新上下文审查器面板
 function updateContextInspector() {
   const node = graph.nodes.find(n => n.id === selectedNodeId);
@@ -791,7 +859,13 @@ function updateContextInspector() {
     return;
   }
 
-  const partition = partitionContext(node.id, graph.nodes, graph.edges);
+  let partition;
+  try {
+    partition = partitionContext(node.id, graph.nodes, graph.edges);
+  } catch (error) {
+    showDagError(error, container);
+    return;
+  }
   const compiled = compilePrompt(partition);
 
   container.innerHTML = `
@@ -908,9 +982,16 @@ function updateContextInspector() {
     </div>
 
     <div style="background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; font-size: 11.5px; line-height: 1.45; color: var(--text-primary);">
-      <span style="color: #38bdf8; font-weight: 600;">物理拓扑隔离：</span>
-      仅连入的有效祖先进入 Prompt，剪断分支在 HTTP 请求中被 100% 物理剥离。
+      <span style="color: #38bdf8; font-weight: 600;">上下文范围</span>
+      只纳入能沿连线到达当前节点的上游内容。已有回答中的引用文字仍会保留。
     </div>
+
+    ${node.source_anchor ? `
+      <details style="margin-bottom: 12px; font-size: 12px;">
+        <summary style="cursor: pointer;">随问题发送的文献原文 · ${escapeHtml(node.source_anchor.doc_name || '')}</summary>
+        <pre style="max-height: 200px; overflow: auto; white-space: pre-wrap;">${escapeHtml(node.source_anchor.excerpt || '旧问题未保存原文，将在首次生成时重新读取目标页。')}</pre>
+      </details>
+    ` : ''}
 
     <!-- 精准 Prompt 折叠查看区（小巧精悍，不挤占界面） -->
     <details open style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px;">
@@ -1086,6 +1167,9 @@ function updateContextInspector() {
 
 // 原地调用大模型生成答案
 async function generateAnswerForNode(node) {
+  const session = workspace;
+  const key = generationKey(node.id);
+  if (!session || switching || generating.has(key)) return;
   const trimmedQ = (node.question || '').trim();
   if (!trimmedQ || trimmedQ === '请输入你的探索问题...') {
     alert("当前课题问题仍为空或处于占位符状态，请先在右侧输入具体的科研问题后再发起生成！");
@@ -1095,7 +1179,13 @@ async function generateAnswerForNode(node) {
   }
 
   // 发起前实时重新编译最新 Prompt（确保包含用户刚敲入的最新字符）
-  const partition = partitionContext(node.id, graph.nodes, graph.edges);
+  let partition;
+  try {
+    partition = partitionContext(node.id, graph.nodes, graph.edges);
+  } catch (error) {
+    showDagError(error);
+    return;
+  }
   const compiled = compilePrompt(partition);
   const promptText = compiled.fullText;
 
@@ -1105,35 +1195,45 @@ async function generateAnswerForNode(node) {
     btn.innerText = `正在调用 ${currentConfig.model} 深度推演中...`;
   }
 
-  node.status = 'generating';
+  generating.add(key);
   renderNodes();
   requestAnimationFrame(() => renderEdges());
   updateStatus(`正在请求 ${currentConfig.model} 生成 #${node.id} ...`);
 
   try {
+    if (!await saveGraph(false) || workspace !== session) return;
+    const latest = graph.nodes.find(n => n.id === node.id);
+    if (!latest || compilePrompt(partitionContext(node.id, graph.nodes, graph.edges)).fullText !== promptText) {
+      updateStatus('上游内容已变化，请确认后重新生成。');
+      return;
+    }
     const res = await fetch('/api/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         nodeId: node.id,
         prompt: promptText,
+        source_anchor: node.source_anchor,
         model: currentConfig.model,
-        sessionId: currentSessionId
+        sessionId: session.id,
+        revision: session.tag.slice(1, -1)
       })
     });
     const data = await res.json();
-    const liveNode = graph.nodes.find(n => n.id === node.id) || node;
+    if (workspace !== session) return;
     if (data.ok) {
-      liveNode.response = data.response;
-      liveNode.status = 'done';
-      if (data.mtime) lastMtime = data.mtime;
-      updateStatus(`${currentConfig.model} 已为 #${node.id} 生成解答`);
+      // The server already committed the answer. Never blindly save our original graph over it.
+      if (session.pending || session.dirty) await saveGraph(false);
+      if (workspace === session) {
+        await session.refresh(() => workspace === session && !session.pending);
+        if (workspace === session) updateStatus(`${currentConfig.model} 已为 #${node.id} 生成解答`);
+      }
     } else {
       showEngineDiagnosticModal(data);
-      liveNode.status = 'idle';
-      updateStatus(`❌ 推演失败: ${data.error || '未知异常'}`);
+      updateStatus(`推演失败: ${data.error || '未知异常'}`);
     }
   } catch (err) {
+    if (workspace !== session) return;
     showEngineDiagnosticModal({
       ok: false,
       error_type: 'network_error',
@@ -1145,14 +1245,16 @@ async function generateAnswerForNode(node) {
         "检查浏览器是否安装了阻止本地请求的网络插件"
       ]
     });
-    const liveNode = graph.nodes.find(n => n.id === node.id) || node;
-    liveNode.status = 'idle';
-    updateStatus(`❌ 网络异常: ${err.message}`);
+    updateStatus(`请求或同步失败: ${err.message}`);
   } finally {
-    saveGraph();
-    renderNodes();
-    requestAnimationFrame(() => renderEdges());
-    if (selectedNodeId === node.id) updateContextInspector();
+    generating.delete(key);
+    if (workspace === session) {
+      renderNodes();
+      requestAnimationFrame(() => renderEdges());
+      if (selectedNodeId === node.id && !document.activeElement?.matches('input, textarea')) {
+        updateContextInspector();
+      }
+    }
   }
 }
 
@@ -1281,29 +1383,19 @@ async function submitConceptInquiry() {
     title: newTitle,
     question: userQuestion,
     response: '',
-    status: shouldAutoAsk ? 'generating' : 'idle',
+    status: 'idle',
     x: posX,
     y: posY
   };
 
-  if (isNeighborhood && neighborhoodActiveContext) {
-    newNode.source_anchor = {
-      doc_name: neighborhoodActiveContext.doc_name,
-      page_range: neighborhoodActiveContext.page_range,
-      target_page: neighborhoodActiveContext.target_page,
-      chapterTitle: neighborhoodActiveContext.chapterTitle
-    };
+  if (neighborhoodActiveContext) {
+    // Save the exact excerpt even if the user chooses to generate later.
+    newNode.source_anchor = neighborhoodActiveContext;
   }
 
-  graph.nodes.push(newNode);
-  if (parentNode) {
-    graph.edges.push({
-      id: `e_${Date.now()}`,
-      source: parentNode.id,
-      target: newId,
-      kind: 'solid'
-    });
-  }
+  if (!appendGraphNode(newNode, parentNode && {
+    id: `e_${newId}`, source: parentNode.id, target: newId, kind: 'solid'
+  })) return;
 
   saveGraph();
   renderNodes();
@@ -1311,55 +1403,11 @@ async function submitConceptInquiry() {
   selectNode(newId);
   inquiryModal.style.display = 'none';
 
-  const boundNeighborhoodCtx = neighborhoodActiveContext ? { ...neighborhoodActiveContext } : null;
   neighborhoodActiveContext = null;
   const banner = document.getElementById('inquiry-neighborhood-banner');
   if (banner) banner.style.display = 'none';
 
-  if (shouldAutoAsk) {
-    const partition = partitionContext(newId, graph.nodes, graph.edges);
-    const compiled = compilePrompt(partition);
-    updateStatus(`正在请求 ${currentConfig.model} 为新分支生成解答...`);
-
-    try {
-      const genPayload = {
-        nodeId: newId,
-        prompt: compiled.fullText,
-        model: currentConfig.model,
-        sessionId: currentSessionId
-      };
-      if (boundNeighborhoodCtx) {
-        genPayload.neighborhood_context = boundNeighborhoodCtx;
-        genPayload.source_anchor = newNode.source_anchor;
-      }
-
-      const res = await fetch('/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(genPayload)
-      });
-      const data = await res.json();
-      const liveNode = graph.nodes.find(n => n.id === newId) || newNode;
-      if (data.ok) {
-        liveNode.response = data.response;
-        liveNode.status = 'done';
-        if (data.mtime) lastMtime = data.mtime;
-        updateStatus(`新分支 #${newId} 已生成`);
-      } else {
-        liveNode.status = 'idle';
-        alert("生成失败: " + data.error);
-      }
-    } catch (e) {
-      const liveNode = graph.nodes.find(n => n.id === newId) || newNode;
-      liveNode.status = 'idle';
-      alert("请求异常: " + e.message);
-    } finally {
-      saveGraph();
-      renderNodes();
-      requestAnimationFrame(() => renderEdges());
-      if (selectedNodeId === newId) updateContextInspector();
-    }
-  }
+  if (shouldAutoAsk) await generateAnswerForNode(newNode);
 }
 
 // 抽屉展开与选项卡切换 (保持上次阅读位置)
@@ -1493,6 +1541,7 @@ async function initDocumentSystem() {
     fileInput.onchange = (e) => {
       if (e.target.files && e.target.files[0]) {
         handleUploadMaterialFile(e.target.files[0]);
+        e.target.value = '';
       }
     };
   }
@@ -1565,7 +1614,7 @@ function renderDocSelectorOptions() {
     opt.dataset.name = m.name;
     opt.dataset.title = m.title;
     opt.innerText = m.name;
-    if (activeUrl && (activeUrl === m.url || activeUrl.endsWith(encodeURIComponent(m.name)) || activeUrl.endsWith(m.name))) {
+    if (activeUrl === m.url || graph.activeDoc?.name === m.name) {
       opt.selected = true;
     }
     selector.appendChild(opt);
@@ -1625,33 +1674,36 @@ async function restoreSessionActiveDoc() {
 // 处理本地文献文件上传
 async function handleUploadMaterialFile(file) {
   if (!file) return;
+  if (!file.size || file.size > 64 * 1024 * 1024) {
+    alert('请选择非空文献，文件大小不能超过 64 MiB。');
+    return;
+  }
+  const sessionId = currentSessionId;
+  const previousUrl = graph.activeDoc?.url;
   try {
     updateStatus(`正在上传文献《${file.name}》...`);
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      const base64Data = e.target.result.split(',')[1];
-      const res = await fetch('/api/upload-material', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: file.name,
-          contentBase64: base64Data
-        })
-      });
-      const data = await res.json();
-      if (data.ok && data.material) {
-        await loadMaterialsCatalog();
-        await switchActiveDocument(data.material, true);
-        openDrawer('reader');
-        updateStatus(`文献《${data.material.name}》已成功上传并绑定至当前课题`);
-      } else {
-        alert("上传文献失败: " + (data.error || "未知错误"));
-      }
-    };
-    reader.readAsDataURL(file);
+    const contentBase64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',')[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    const res = await fetch('/api/upload-material', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, contentBase64 })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok || !data.material) throw new Error(data.error || '上传失败');
+    await loadMaterialsCatalog();
+    if (sessionId !== currentSessionId || previousUrl !== graph.activeDoc?.url) return;
+    await switchActiveDocument(data.material, true);
+    if (sessionId !== currentSessionId || data.material.url !== graph.activeDoc?.url) return;
+    openDrawer('reader');
+    updateStatus(`已上传并绑定《${data.material.name}》`);
   } catch (e) {
-    console.error("上传文献异常:", e);
-    alert("上传异常: " + e.message);
+    updateStatus('文献上传失败');
+    alert('上传文献失败：' + e.message);
   }
 }
 
@@ -2092,6 +2144,17 @@ function extractConceptsFromExcerpt(text) {
   return result.slice(0, 10);
 }
 
+function evidencePages(anchor) {
+  const pages = anchor.included_pages;
+  if (Array.isArray(pages) && pages.length) {
+    if (pages.length > 1 && pages[pages.length - 1] - pages[0] === pages.length - 1) {
+      return `P.${pages[0]}–${pages[pages.length - 1]}`;
+    }
+    return `P.${pages.join('、')}`;
+  }
+  return 'P.' + (Array.isArray(anchor.page_range) ? anchor.page_range.join('–') : anchor.target_page);
+}
+
 // 打开“文献邻域探针研读”对话框
 async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
   const docSelector = document.getElementById('doc-selector');
@@ -2106,7 +2169,9 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
     alert('请先在文献阅读器中选择或载入文献资产！');
     return;
   }
-  const page = targetPage || currentPdfPageNum || 1;
+  const page = currentDocMode === 'pdf' ? (targetPage || currentPdfPageNum || 1) : 1;
+  const sessionId = currentSessionId;
+  const docUrl = graph.activeDoc?.url;
   updateStatus(`正在提取文献《${docName}》第 P.${page} 页前后邻域物理切片...`);
 
   try {
@@ -2120,33 +2185,28 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
       })
     });
     const data = await res.json();
+    if (sessionId !== currentSessionId || docUrl !== graph.activeDoc?.url) return;
     if (!data.ok) {
       throw new Error(data.error || '提取切片失败');
     }
 
-    neighborhoodActiveContext = {
-      doc_name: data.doc_name,
-      target_page: data.target_page,
-      page_range: data.page_range,
-      excerpt: data.excerpt,
-      char_count: data.char_count,
-      total_pages: data.total_pages,
-      chapterTitle: chapterTitle
-    };
+    const { ok, ...snapshot } = data;
+    neighborhoodActiveContext = { ...snapshot, chapterTitle };
+    const pages = evidencePages(snapshot);
 
     const headingEl = document.getElementById('inquiry-modal-heading');
     if (headingEl) headingEl.innerText = chapterTitle ? `针对章节【${chapterTitle}】展开邻域研读` : `针对第 P.${page} 页展开邻域研读`;
 
     const parentTitleEl = document.getElementById('inquiry-parent-title');
-    if (parentTitleEl) parentTitleEl.innerText = `文献: ${data.doc_name} · 物理切片: P.${data.page_range[0]}-${data.page_range[1]}`;
+    if (parentTitleEl) parentTitleEl.innerText = `《${data.doc_name}》 · ${pages}`;
 
     const banner = document.getElementById('inquiry-neighborhood-banner');
     if (banner) {
       banner.style.display = 'block';
       const targetEl = document.getElementById('neighborhood-banner-target');
-      if (targetEl) targetEl.innerText = `P.${data.target_page} ± 2 (P.${data.page_range[0]}-${data.page_range[1]})`;
+      if (targetEl) targetEl.innerText = `目标 P.${data.target_page} · 实际选取 ${pages}`;
       const charsEl = document.getElementById('neighborhood-banner-chars');
-      if (charsEl) charsEl.innerText = `${data.char_count.toLocaleString()} 字符`;
+      if (charsEl) charsEl.innerText = `${data.char_count.toLocaleString()} 字符${data.truncated ? ' · 已截取' : ''}`;
       const docEl = document.getElementById('neighborhood-banner-doc');
       if (docEl) docEl.innerText = `文献: ${data.doc_name}${chapterTitle ? ' · 章节: ' + chapterTitle : ''}`;
     }
@@ -2164,7 +2224,7 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
         chip.title = `点击填入关于【${c}】的探针问题`;
         chip.onclick = () => {
           const textarea = document.getElementById('inquiry-question-input');
-          textarea.value = `基于文献 P.${data.page_range[0]}-${data.page_range[1]} 原文切片，深入剖析【${c}】的物理机理、数学推导与实验参数。`;
+          textarea.value = `基于文献 ${pages} 原文，说明【${c}】的核心含义和文中的相关论据。`;
           textarea.focus();
         };
         chipsContainer.appendChild(chip);
@@ -2173,7 +2233,7 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
 
     const textarea = document.getElementById('inquiry-question-input');
     const defaultTopic = chapterTitle || (concepts.length > 0 ? concepts[0] : `第 P.${page} 页核心推论`);
-    textarea.value = `基于文献 P.${data.page_range[0]}-${data.page_range[1]} 物理原文切片，深入剖析【${defaultTopic}】的理论推导与实验实证结论。`;
+    textarea.value = `基于文献 ${pages} 原文，分析【${defaultTopic}】的论证过程和依据，并标注对应页码。`;
 
     inquiryParentNode = null;
     if (selectedNodeId) {
@@ -2186,7 +2246,7 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
       textarea.focus();
     }, 100);
 
-    updateStatus(`邻域切片 P.${data.page_range[0]}-${data.page_range[1]} 已挂载至研读探针`);
+    updateStatus(`已提取 ${pages} 原文`);
   } catch (err) {
     console.error('获取邻域切片失败:', err);
     alert(`获取文献邻域物理切片失败: ${err.message}`);
@@ -2202,21 +2262,21 @@ window.jumpToNodeSourceAnchor = async function(nodeId, event) {
   if (!node || !node.source_anchor) return;
   const sa = node.source_anchor;
 
-  const drawer = document.getElementById('drawer');
-  if (drawer && !drawer.classList.contains('open')) {
-    openDrawer('reader');
-  } else {
-    const readerTabBtn = document.querySelector('.drawer-tab[data-tab="reader"]');
-    if (readerTabBtn) readerTabBtn.click();
+  const docItem = materialsCatalog.find(m => m.name === sa.doc_name);
+  if (!docItem) {
+    alert(sa.excerpt ? '未找到原文文件，可在问题详情中查看保存的文献片段。' : '未找到原文文件，请恢复该文件后重试。');
+    return;
   }
-
-  const docItem = materialsCatalog.find(m => m.name === sa.doc_name || m.title === sa.doc_name);
-  if (docItem && (!graph.activeDoc || graph.activeDoc.name !== docItem.name)) {
-    await switchActiveDocument(docItem, false);
+  const sourceWorkspace = workspace;
+  openDrawer('reader');
+  if (graph.activeDoc?.name !== docItem.name) {
+    await switchActiveDocument(docItem, true);
   }
+  if (docItem.type !== 'pdf') return;
 
   const targetPage = sa.target_page || (sa.page_range && sa.page_range[0]) || 1;
   setTimeout(() => {
+    if (workspace !== sourceWorkspace || graph.activeDoc?.name !== docItem.name) return;
     jumpToOutlinePage(targetPage);
   }, 160);
 };
@@ -3006,16 +3066,10 @@ function pushAnnotationToCanvas(ann) {
     y: newY
   };
 
-  graph.nodes.push(newNode);
-
-  if (selectedNodeId && selectedNodeId !== newId) {
-    graph.edges.push({
-      id: `e_${newId}_${selectedNodeId}`,
-      source: newId,
-      target: selectedNodeId,
-      kind: isQuestion ? 'solid' : 'dashed'
-    });
-  }
+  if (!appendGraphNode(newNode, selectedNodeId && {
+    id: `e_${newId}_${selectedNodeId}`, source: newId, target: selectedNodeId,
+    kind: isQuestion ? 'solid' : 'dashed'
+  })) return;
 
   saveGraph();
   renderNodes();
@@ -3117,19 +3171,20 @@ function initReaderAnnotationSystem() {
       currentActiveAnnotation = annotation;
       annotation.note = noteInput.value;
       annotation.updatedAt = new Date().toISOString();
+      workspace.dirty = true;
       const annotationSessionId = currentSessionId;
 
       const saveStatus = document.getElementById('bubble-save-status');
       if (saveStatus) saveStatus.innerText = '正在保存...';
 
       clearTimeout(noteDebounceTimer);
-      noteDebounceTimer = setTimeout(() => {
+      noteDebounceTimer = setTimeout(async () => {
         if (currentSessionId !== annotationSessionId) return;
         const annotation = (graph.annotations || []).find(a => a.id === annotationId);
         if (!annotation) return;
-        debouncedSave();
+        const saved = await saveGraph(false);
         if (saveStatus && currentActiveAnnotation?.id === annotationId) {
-          saveStatus.innerText = '已自动保存';
+          saveStatus.innerText = saved ? '已自动保存' : '保存失败';
         }
         renderAnnotationsForPage(annotation.page);
         renderAnnotationsSidebar();
@@ -3424,7 +3479,7 @@ window.extractSelectedToCanvas = () => {
     y: 80 + Math.random() * 80
   };
 
-  graph.nodes.push(newNode);
+  if (!appendGraphNode(newNode)) return;
   saveGraph();
   renderNodes();
   requestAnimationFrame(() => renderEdges());
@@ -3468,7 +3523,7 @@ window.importEntireDocumentAsMaterial = async () => {
     y: 100 + Math.random() * 60
   };
 
-  graph.nodes.push(newNode);
+  if (!appendGraphNode(newNode)) return;
   saveGraph();
   renderNodes();
   requestAnimationFrame(() => renderEdges());
@@ -3627,7 +3682,7 @@ function setupPdfSnipper() {
       y: 80 + Math.random() * 80
     };
 
-    graph.nodes.push(newNode);
+    if (!appendGraphNode(newNode)) return;
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
@@ -3652,6 +3707,7 @@ window.retryOcrFormula = (nodeId, event) => {
 };
 
 async function transcribeFormula(nodeOrId, imageUrl, citation) {
+  const session = workspace;
   const nodeId = typeof nodeOrId === 'string' ? nodeOrId : nodeOrId.id;
   const liveNode = graph.nodes.find(n => n.id === nodeId);
   if (liveNode) {
@@ -3669,6 +3725,7 @@ async function transcribeFormula(nodeOrId, imageUrl, citation) {
       body: JSON.stringify({ imageUrl, citation })
     });
     const data = await res.json();
+    if (workspace !== session) return;
     const targetNode = graph.nodes.find(n => n.id === nodeId);
     if (targetNode) {
       if (data.ok && data.analysis) {
@@ -3689,6 +3746,7 @@ async function transcribeFormula(nodeOrId, imageUrl, citation) {
     }
   } catch (err) {
     console.error("公式解析异常:", err);
+    if (workspace !== session) return;
     const targetNode = graph.nodes.find(n => n.id === nodeId);
     if (targetNode) {
       targetNode.ocrStatus = 'failed';
@@ -3713,28 +3771,16 @@ async function transcribeFormula(nodeOrId, imageUrl, citation) {
 
 
 
-async function loadSessions() {
-  try {
-    const res = await fetch('/api/sessions');
-    const data = await res.json();
-    sessionsList = data.sessions || [];
-    currentSessionId = data.activeId || (sessionsList[0] ? sessionsList[0].id : 'session_default');
-    updateCurrentSessionBadge();
-    renderSessionsList();
-  } catch (e) {
-    console.warn("加载课题会话列表失败:", e);
-  }
-}
-
 async function loadSessionsListOnly() {
+  const session = workspace;
   try {
-    const res = await fetch('/api/sessions');
-    const data = await res.json();
-    sessionsList = data.sessions || [];
+    const data = await requestJson('/api/sessions');
+    if (workspace !== session) return;
+    sessionsList = data.sessions;
     updateCurrentSessionBadge();
     renderSessionsList();
-  } catch (e) {
-    // 静默失败
+  } catch (error) {
+    updateStatus(`课题列表更新失败: ${error.message}`);
   }
 }
 
@@ -3829,135 +3875,64 @@ function closeSidebar() {
   if (backdrop) backdrop.style.display = 'none';
 }
 
-function isGeneratingAnyNode() {
-  return graph.nodes && graph.nodes.some(n => n.status === 'generating');
+async function sessionAction(action, payload) {
+  if (switching || !workspace) return;
+  switching = true;
+  document.body.inert = true;
+  try {
+    if (!await saveGraph(false)) return;
+    const result = await requestJson(`/api/sessions/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const moving = action === 'switch' || action === 'new' ||
+      (action === 'delete' && payload.sessionId === currentSessionId);
+    if (moving) {
+      const next = await GraphSession.open(result.activeId, acceptWorkspaceUpdate);
+      if (workspace.dirty && !await saveGraph(false)) return;
+      activateWorkspace(next);
+      if (action === 'new') selectedNodeId = graph.nodes[0]?.id ?? null;
+      renderNodes();
+      updateContextInspector();
+      requestAnimationFrame(() => { renderEdges(); fitView(); });
+      closeSidebar();
+      await restoreSessionActiveDoc();
+    } else if (action === 'rename' && payload.sessionId === currentSessionId) {
+      graph.project = result.session.title;
+    }
+    await loadSessionsListOnly();
+    if (result.warning) alert(result.warning);
+    updateStatus('课题已更新');
+  } catch (error) {
+    alert(`课题操作未完成: ${error.message}`);
+    await loadSessionsListOnly();
+  } finally {
+    document.body.inert = false;
+    switching = false;
+  }
 }
 
 async function switchSession(sessionId) {
-  if (isGeneratingAnyNode()) {
-    if (!confirm("当前课题中尚有节点在模型生成中，切换后后台仍会完成写入，确定切换吗？")) return;
-  }
-  await saveGraph();
-
-  try {
-    updateStatus("正在切换课题...");
-    const res = await fetch('/api/sessions/switch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      currentSessionId = sessionId;
-      lastMtime = 0;
-      await loadGraph();
-      await loadSessions();
-      await restoreSessionActiveDoc();
-      selectedNodeId = null;
-      renderNodes();
-      updateReaderAnnotationCount();
-      renderAllVisibleAnnotations();
-      requestAnimationFrame(() => {
-        renderEdges();
-        fitView();
-      });
-      closeSidebar();
-      updateStatus(`就绪 · 已切换至课题: ${document.getElementById('current-session-title')?.innerText || ''}`);
-    }
-  } catch (e) {
-    console.error("切换课题失败:", e);
-    alert("切换课题失败: " + e.message);
-  }
+  if (graph.nodes.some(n => generating.has(generationKey(n.id))) &&
+      !confirm("当前课题的解答仍在生成，切换后将在原课题保存。确定切换吗？")) return;
+  return sessionAction('switch', { sessionId });
 }
 
 async function handleCreateNewSession() {
-  const title = prompt("请输入新研究课题名称（例如：量子纠缠与贝尔不等式、Transformer注意力机制等）：", "新探索课题");
-  if (title === null) return;
-  
-  await saveGraph();
-
-  try {
-    updateStatus("正在创建新课题...");
-    const res = await fetch('/api/sessions/new', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: title.trim() })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      currentSessionId = data.activeId;
-      lastMtime = 0;
-      await loadGraph();
-      await loadSessions();
-      await restoreSessionActiveDoc();
-      if (graph.nodes.length > 0) {
-        selectedNodeId = graph.nodes[0].id;
-        updateContextInspector();
-      } else {
-        selectedNodeId = null;
-      }
-      renderNodes();
-      requestAnimationFrame(() => renderEdges());
-      closeSidebar();
-      updateStatus(`就绪 · 新课题已建立: ${data.session.title}`);
-    }
-  } catch (e) {
-    console.error("创建新课题失败:", e);
-    alert("创建新课题失败: " + e.message);
-  }
+  const title = prompt("请输入新研究课题名称", "新探索课题");
+  if (title !== null) return sessionAction('new', { title: title.trim() });
 }
 
 async function handleRenameSession(sessionId, oldTitle) {
-  const newTitle = prompt("重命名研究课题名称：", oldTitle);
-  if (!newTitle || newTitle.trim() === oldTitle) return;
-
-  try {
-    const res = await fetch('/api/sessions/rename', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, title: newTitle.trim() })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      await loadSessions();
-      if (sessionId === currentSessionId) {
-        const titleEl = document.getElementById('current-session-title');
-        if (titleEl) titleEl.innerText = newTitle.trim();
-      }
-    }
-  } catch (e) {
-    console.error("重命名课题失败:", e);
-  }
+  const title = prompt("重命名研究课题", oldTitle)?.trim();
+  if (title && title !== oldTitle) return sessionAction('rename', { sessionId, title });
 }
 
 async function handleDeleteSession(sessionId, title) {
-  if (sessionsList.length <= 1) {
-    alert("至少保留一个研究课题，无法删除最后一个课题。");
-    return;
-  }
-  if (!confirm(`确定要彻底删除研究课题【${title}】吗？该操作不可撤销。`)) return;
-
-  try {
-    const res = await fetch('/api/sessions/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      if (sessionId === currentSessionId) {
-        currentSessionId = data.activeId;
-        lastMtime = 0;
-        await loadGraph();
-        selectedNodeId = null;
-        renderNodes();
-        requestAnimationFrame(() => renderEdges());
-      }
-      await loadSessions();
-    }
-  } catch (e) {
-    console.error("删除课题失败:", e);
-    alert("删除课题失败: " + e.message);
+  if (sessionsList.length <= 1) return alert("至少保留一个研究课题。");
+  if (confirm(`确定要彻底删除研究课题【${title}】吗？该操作不可撤销。`)) {
+    return sessionAction('delete', { sessionId });
   }
 }
 
@@ -3967,7 +3942,7 @@ function setupEventListeners() {
 
   // 画布平移与点击空白处取消选中
   container.addEventListener('mousedown', (e) => {
-    if (e.target.closest('.node') || e.target.closest('.port') || e.target.closest('.zoom-controls')) return;
+    if (e.target.closest('.node, .port, .zoom-controls, .edge-hitarea')) return;
     isPanning = true;
     startPan = { x: e.clientX - pan.x, y: e.clientY - pan.y };
   });
@@ -4009,7 +3984,7 @@ function setupEventListeners() {
         unpluggingState.isDragging = true;
         tempMousePos = screenToWorld(e.clientX, e.clientY);
         if (unpluggingState.pulledEdge) {
-          const origPath = svgEdges.querySelector(`.edge-path[data-edge-id="${unpluggingState.pulledEdge.id}"]`);
+          const origPath = edgePaths.get(unpluggingState.pulledEdge.id)?.path;
           if (origPath) origPath.classList.add('unplugging');
         }
       }
@@ -4055,28 +4030,15 @@ function setupEventListeners() {
       : (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(e.clientX, e.clientY) : null);
 
     if (connectingSourceId) {
-      const portIn = rawTargetEl?.closest('.port.in');
-      if (portIn) {
-        const targetId = portIn.dataset.node;
-        if (targetId && targetId !== connectingSourceId) {
-          const exists = graph.edges.some(edge => edge.source === connectingSourceId && edge.target === targetId);
-          if (!exists) {
-            pushGraphHistory();
-            graph.edges.push({
-              id: `e_${Date.now()}`,
-              source: connectingSourceId,
-              target: targetId,
-              kind: e.shiftKey ? 'dashed' : 'solid'
-            });
-            saveGraph();
-            updateStatus(`已建立连线: ${connectingSourceId} -> ${targetId}`);
-            if (selectedNodeId === targetId) updateContextInspector();
-            renderEdges();
-          }
-        }
-      }
+      const target = rawTargetEl?.closest('.port.in')?.dataset.node;
+      const source = connectingSourceId;
       connectingSourceId = null;
       updateTempConnectingEdge();
+      if (target) {
+        applyConnection({
+          id: `e_${Date.now()}`, source, target, kind: e.shiftKey ? 'dashed' : 'solid'
+        });
+      }
     }
 
     if (unpluggingState) {
@@ -4092,16 +4054,14 @@ function setupEventListeners() {
           const dropNode = rawTargetEl?.closest('.node');
 
           // 1. 拖到其他下游节点的输入端口：连线改接 (Rewire)
-          if (dropPortIn && state.pulledEdge) {
-            const newTargetId = dropPortIn.dataset.node;
-            if (newTargetId && newTargetId !== state.pulledEdge.source && newTargetId !== state.targetId) {
-              pushGraphHistory();
-              state.pulledEdge.target = newTargetId;
-              saveGraph();
-              renderEdges();
-              showToastNotification(`连线已成功改接到新下游节点`, () => undoGraph());
-              return;
+          if (dropPortIn) {
+            const target = dropPortIn.dataset.node;
+            if (state.pulledEdge && target !== state.targetId) {
+              applyConnection({ ...state.pulledEdge, target }, state.pulledEdge);
+            } else if (!state.pulledEdge && state.incoming.length > 1) {
+              showToastNotification('此端口有多条入边，请先选择要调整的连线');
             }
+            return;
           }
 
           // 2. 拖到特定上游节点或其输出端口：精准剪断该特定上游依赖
@@ -4249,7 +4209,7 @@ function setupEventListeners() {
   document.getElementById('btn-add-question').onclick = () => {
     const newId = `n_q_${Date.now()}`;
     const screenCenter = screenToWorld(window.innerWidth / 3, window.innerHeight / 2.5);
-    graph.nodes.push({
+    if (!appendGraphNode({
       id: newId,
       kind: 'question',
       title: '新探索课题',
@@ -4258,7 +4218,7 @@ function setupEventListeners() {
       status: 'idle',
       x: Math.max(40, screenCenter.x - 160),
       y: Math.max(40, screenCenter.y - 80)
-    });
+    })) return;
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
@@ -4281,7 +4241,7 @@ function setupEventListeners() {
     btnAddTracer.onclick = () => {
       const newId = `n_tracer_${Date.now()}`;
       const screenCenter = screenToWorld(window.innerWidth / 3, window.innerHeight / 2.5);
-      graph.nodes.push({
+      if (!appendGraphNode({
         id: newId,
         kind: 'tracer',
         tracer: 'socket_lifecycle',
@@ -4290,7 +4250,7 @@ function setupEventListeners() {
         width: 740,
         x: Math.max(40, screenCenter.x - 200),
         y: Math.max(40, screenCenter.y - 120)
-      });
+      })) return;
       saveGraph();
       renderNodes();
       requestAnimationFrame(() => renderEdges());
@@ -4361,16 +4321,9 @@ function setupEventListeners() {
         createdAt: Date.now()
       };
 
-      graph.nodes.push(newNode);
-
-      if (targetId && targetNode) {
-        graph.edges.push({
-          id: `e_${newId}_${targetId}`,
-          source: newId,
-          target: targetId,
-          kind: 'solid'
-        });
-      }
+      if (!appendGraphNode(newNode, targetId && {
+        id: `e_${newId}_${targetId}`, source: newId, target: targetId, kind: 'solid'
+      })) return;
 
       saveGraph();
       renderNodes();
@@ -4414,7 +4367,6 @@ function setupEventListeners() {
       hint: '服务商：本地 Antigravity 代理 · 自动探测本地端口，无需配置第三方 Key',
       linkText: '',
       linkUrl: '#',
-      defaultKey: 'sk-antigravity',
       models: [
         { id: 'gemini-3.8-flash-high', name: 'gemini-3.8-flash-high (Google 深度思考 · 推荐)' },
         { id: 'gemini-3.1-pro', name: 'gemini-3.1-pro (长上下文/深度逻辑)' },
@@ -4436,7 +4388,6 @@ function setupEventListeners() {
       hint: '服务商：硅基流动 · 适用 DeepSeek-V4 Pro (推理) + Qwen2.5-VL-72B (视觉)',
       linkText: 'cloud.siliconflow.cn ↗',
       linkUrl: 'https://cloud.siliconflow.cn/account/ak',
-      defaultKey: '',
       models: [
         { id: 'deepseek-ai/DeepSeek-V4-Pro', name: 'deepseek-ai/DeepSeek-V4-Pro (官方首选推演)' },
         { id: 'deepseek-ai/DeepSeek-R1', name: 'deepseek-ai/DeepSeek-R1 (深度长思维链)' },
@@ -4456,7 +4407,6 @@ function setupEventListeners() {
       hint: '服务商：阿里百炼 · 适用 Qwen3.8-Max (推理) + qwen-vl-max (视觉)',
       linkText: 'bailian.console.aliyun.com ↗',
       linkUrl: 'https://bailian.console.aliyun.com/?apiKey=1',
-      defaultKey: '',
       models: [
         { id: 'qwen3.8-max', name: 'qwen3.8-max (百炼最新学术旗舰)' },
         { id: 'qwen-max', name: 'qwen-max (复杂学术长文)' },
@@ -4477,7 +4427,6 @@ function setupEventListeners() {
       hint: '服务商：DeepSeek 开放平台 · 适用 deepseek-chat / deepseek-reasoner',
       linkText: 'platform.deepseek.com ↗',
       linkUrl: 'https://platform.deepseek.com/api_keys',
-      defaultKey: '',
       models: [
         { id: 'deepseek-chat', name: 'deepseek-chat (DeepSeek-V3 极速通用)' },
         { id: 'deepseek-reasoner', name: 'deepseek-reasoner (DeepSeek-R1 深度长思维链)' }
@@ -4488,13 +4437,12 @@ function setupEventListeners() {
     },
     custom_proxy: {
       name: '中转反代',
-      api_base: 'https://api.openai-proxy.org/v1',
+      api_base: '',
       model: 'deepseek-chat',
       vision_model: 'gpt-4o',
       hint: '服务商：自定义反代/中转站 · 支持任意 OpenAI 兼容云端中转 API',
       linkText: '反代配置指南 ↗',
-      linkUrl: 'https://github.com/Shengxuan2513/AxiomFlow',
-      defaultKey: '',
+      linkUrl: 'https://github.com/lzl86/AxiomFlow#2-配置大模型-api',
       models: [
         { id: 'deepseek-chat', name: 'deepseek-chat (通用推理)' },
         { id: 'deepseek-reasoner', name: 'deepseek-reasoner (深度长思考)' },
@@ -4513,7 +4461,6 @@ function setupEventListeners() {
       hint: '服务商：OpenAI 官方 · 适用 GPT-4o / o1 / o3-mini',
       linkText: 'platform.openai.com ↗',
       linkUrl: 'https://platform.openai.com/api-keys',
-      defaultKey: '',
       models: [
         { id: 'gpt-4o', name: 'gpt-4o (全能旗舰 · 推荐)' },
         { id: 'gpt-4o-mini', name: 'gpt-4o-mini (轻量极速)' },
@@ -4527,20 +4474,71 @@ function setupEventListeners() {
     }
   };
 
-  function getSavedProviderKeys() {
+  // Legacy caches can contain the only copy of a key for an inactive provider.
+  // Detect the storage key without reading, copying or submitting its contents.
+  const legacyNotice = document.getElementById('cfg-legacy-notice');
+  try {
+    legacyNotice.hidden = !Object.keys(localStorage).includes('axiomflow_provider_keys');
+  } catch {
+    // Storage may be disabled by the browser.
+  }
+  document.getElementById('cfg-delete-legacy').onclick = () => {
+    if (!confirm('确定清除本浏览器中所有旧版服务商密钥？此操作不可撤销，不影响 config.json。')) return;
     try {
-      return JSON.parse(localStorage.getItem('axiomflow_provider_keys') || '{}');
-    } catch (e) {
-      return {};
+      localStorage.removeItem('axiomflow_provider_keys');
+      legacyNotice.hidden = true;
+    } catch {
+      alert('浏览器阻止了清理，请在浏览器的站点数据设置中清除缓存。');
     }
+  };
+
+  const apiKeyInput = document.getElementById('cfg-api-key');
+  const clearKey = document.getElementById('cfg-clear-key');
+  const clearKeyLabel = document.getElementById('cfg-clear-key-label');
+  const cfgApiBaseInput = document.getElementById('cfg-api-base');
+  const btnToggleKey = document.getElementById('btn-toggle-key-visibility');
+  const testStatusEl = document.getElementById('cfg-test-status');
+  let settingsRevision = 0;
+
+  function invalidateProbeResults() {
+    settingsRevision++;
+    testStatusEl.style.display = 'none';
+  }
+  settingsModal.addEventListener('input', invalidateProbeResults);
+
+  function resetKeyInput() {
+    apiKeyInput.type = 'password';
+    apiKeyInput.value = '';
+    apiKeyInput.disabled = false;
+    clearKey.checked = false;
+    btnToggleKey.innerText = '显';
   }
 
-  function saveProviderKey(providerKey, keyVal) {
-    if (!providerKey) return;
-    const keys = getSavedProviderKeys();
-    keys[providerKey] = (keyVal || '').trim();
-    localStorage.setItem('axiomflow_provider_keys', JSON.stringify(keys));
+  function keyUpdate() {
+    const key = apiKeyInput.value.trim();
+    // Missing means retain the current base's stored key. Empty means remove it.
+    return clearKey.checked || key ? { api_key: key } : {};
   }
+
+  function refreshKeyStatus() {
+    const address = sanitizeClientApiBase(cfgApiBaseInput.value);
+    const stored = (currentConfig.configured_bases || []).includes(address);
+    const status = document.getElementById('cfg-key-status');
+    const entered = !!apiKeyInput.value.trim();
+    clearKeyLabel.hidden = !stored;
+    if (!stored) clearKey.checked = false;
+    apiKeyInput.disabled = clearKey.checked;
+    status.textContent = clearKey.checked ? '待移除' : entered ? '待保存' : stored ? '已保存' : '未设置';
+    status.style.color = stored && !clearKey.checked ? '#10b981' : 'var(--text-secondary)';
+    apiKeyInput.placeholder = clearKey.checked ? '使用无密钥连接' :
+      stored ? '留空保留已存密钥，输入以替换' : '可选，按接口地址独立保存';
+  }
+
+  apiKeyInput.addEventListener('input', refreshKeyStatus);
+  clearKey.addEventListener('change', () => {
+    apiKeyInput.value = '';
+    refreshKeyStatus();
+  });
 
   let currentActiveProvider = 'localproxy';
 
@@ -4614,27 +4612,30 @@ function setupEventListeners() {
         vHtml += `</optgroup>`;
       }
       visionSelect.innerHTML = vHtml;
-      visionSelect.value = targetVision !== undefined ? targetVision : (preset.vision_model || '');
+      const vision = targetVision ?? preset.vision_model ?? '';
+      const available = new Set(Array.from(visionSelect.options, option => option.value));
+      for (const id of [vision, ...(fetchedOnlineModels || [])]) {
+        if (id && !available.has(id)) {
+          visionSelect.add(new Option(id, id));
+          available.add(id);
+        }
+      }
+      visionSelect.value = vision;
     }
   }
 
-  function updatePresetButtonsState(api_base) {
-    const cleanBase = (api_base || '').trim().replace(/\/+$/, '');
-    let matchedKey = null;
-    document.querySelectorAll('.btn-preset-provider').forEach(btn => {
-      const pKey = btn.dataset.provider;
-      const p = PROVIDER_PRESETS[pKey];
-      if (p && cleanBase === p.api_base.replace(/\/+$/, '')) {
-        btn.classList.add('active');
-        matchedKey = pKey;
-      } else {
-        btn.classList.remove('active');
-      }
+  function matchingProvider(address) {
+    const base = sanitizeClientApiBase(address);
+    return Object.keys(PROVIDER_PRESETS).find(key => PROVIDER_PRESETS[key].api_base === base) || 'custom_proxy';
+  }
+
+  function updatePresetButtonsState(address) {
+    currentActiveProvider = matchingProvider(address);
+    document.querySelectorAll('.btn-preset-provider').forEach(button => {
+      button.classList.toggle('active', button.dataset.provider === currentActiveProvider);
     });
-    if (matchedKey) {
-      currentActiveProvider = matchedKey;
-      updateProviderHintBar(matchedKey);
-    }
+    updateProviderHintBar(currentActiveProvider);
+    refreshKeyStatus();
   }
 
   function updateProviderHintBar(pKey) {
@@ -4642,7 +4643,6 @@ function setupEventListeners() {
     const hintBar = document.getElementById('cfg-provider-hint-bar');
     const hintText = document.getElementById('cfg-provider-hint-text');
     const hintLink = document.getElementById('cfg-provider-link');
-    const keyStatus = document.getElementById('cfg-key-status');
     if (!preset || !hintBar) return;
 
     if (hintText) hintText.innerText = preset.hint;
@@ -4651,36 +4651,24 @@ function setupEventListeners() {
       hintLink.href = preset.linkUrl;
       hintLink.style.display = preset.linkUrl === '#' || !preset.linkUrl ? 'none' : 'inline-flex';
     }
-    if (keyStatus) {
-      const savedKeys = getSavedProviderKeys();
-      const currentInputKey = (document.getElementById('cfg-api-key')?.value || '').trim();
-      const hasKey = !!(savedKeys[pKey] || currentInputKey || (currentConfig.api_key && currentConfig.api_base?.includes(pKey)));
-      keyStatus.innerText = hasKey ? '已记忆本地私钥 ✓' : '请粘贴 Key';
-      keyStatus.style.color = hasKey ? '#10b981' : '#f59e0b';
-    }
   }
 
-  // 客户端 URL 自动规范化
-  function sanitizeClientApiBase(url) {
-    if (!url) return '';
-    let clean = url.trim();
-    if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
-      if (clean.includes('127.0.0.1') || clean.includes('localhost')) {
-        clean = 'http://' + clean;
-      } else {
-        clean = 'https://' + clean;
-      }
+  function sanitizeClientApiBase(address) {
+    let base = address.trim();
+    if (!base) return '';
+    if (!base.includes('://')) {
+      const local = /^(?:localhost|127\.0\.0\.1|\[::1\])(?:[/:]|$)/i.test(base);
+      base = (local ? 'http://' : 'https://') + base;
     }
-    clean = clean.replace(/\/chat\/completions\/?$/, '');
-    clean = clean.replace(/\/models\/?$/, '');
-    clean = clean.replace(/\/+$/, '');
     try {
-      const u = new URL(clean);
-      if (u.pathname === '' || u.pathname === '/') {
-        clean = clean + '/v1';
-      }
-    } catch(e) {}
-    return clean;
+      const url = new URL(base);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
+          url.search || url.hash || /[\s\\?#]/.test(base)) return base;
+      const path = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|models)$/, '');
+      return url.origin + (path || '/v1');
+    } catch {
+      return base;
+    }
   }
 
   // 引擎连接异常与自愈诊断弹窗
@@ -4717,7 +4705,7 @@ function setupEventListeners() {
     }
     
     if (summaryEl) {
-      summaryEl.innerHTML = `<strong>⚠️ 异常信息：</strong>${errorMsg}`;
+      summaryEl.textContent = '⚠️ 异常信息：' + errorMsg;
     }
     
     if (apiBaseEl) apiBaseEl.innerText = apiBase;
@@ -4786,47 +4774,34 @@ function setupEventListeners() {
       currentActiveProvider = pKey;
       document.getElementById('cfg-api-base').value = preset.api_base;
 
-      // 智能恢复该服务商已保存的专属 Key
-      const savedKeys = getSavedProviderKeys();
-      const apiKeyInput = document.getElementById('cfg-api-key');
-      if (apiKeyInput) {
-        if (savedKeys[pKey]) {
-          apiKeyInput.value = savedKeys[pKey];
-        } else if (preset.defaultKey) {
-          apiKeyInput.value = preset.defaultKey;
-        } else {
-          apiKeyInput.value = '';
-        }
-      }
+      resetKeyInput();
 
       // 动态适配该服务商专属模型目录
       populateModelOptions(pKey, preset.model, preset.vision_model);
 
-      // 重置连通性状态框
-      const testStatusEl = document.getElementById('cfg-test-status');
-      if (testStatusEl) testStatusEl.style.display = 'none';
-
+      invalidateProbeResults();
       updatePresetButtonsState(preset.api_base);
-      updateProviderHintBar(pKey);
+      if (!preset.api_base) cfgApiBaseInput.focus();
     };
   });
 
-  // API Base 输入框失焦时自动规范化
-  const cfgApiBaseInput = document.getElementById('cfg-api-base');
-  if (cfgApiBaseInput) {
-    cfgApiBaseInput.onblur = () => {
-      const sanitized = sanitizeClientApiBase(cfgApiBaseInput.value);
-      if (sanitized && sanitized !== cfgApiBaseInput.value) {
-        cfgApiBaseInput.value = sanitized;
-      }
-      updatePresetButtonsState(cfgApiBaseInput.value);
-    };
-  }
+  cfgApiBaseInput.addEventListener('input', () => {
+    // An unsaved key typed for one endpoint must never follow a URL edit.
+    resetKeyInput();
+    updatePresetButtonsState(cfgApiBaseInput.value);
+  });
+  cfgApiBaseInput.addEventListener('blur', () => {
+    cfgApiBaseInput.value = sanitizeClientApiBase(cfgApiBaseInput.value);
+    updatePresetButtonsState(cfgApiBaseInput.value);
+  });
 
   // 主模型下拉选择与自定义输入框联动
   const modelSelectEl = document.getElementById('cfg-model-select');
   const customBoxEl = document.getElementById('cfg-custom-model-box');
   const customInputEl = document.getElementById('cfg-custom-model-input');
+  function selectedModel() {
+    return modelSelectEl.value === '__custom__' ? customInputEl.value.trim() : modelSelectEl.value;
+  }
   if (modelSelectEl) {
     modelSelectEl.onchange = () => {
       if (modelSelectEl.value === '__custom__') {
@@ -4870,29 +4845,31 @@ function setupEventListeners() {
   if (btnFetchModels) {
     btnFetchModels.onclick = async () => {
       const api_base = (document.getElementById('cfg-api-base')?.value || '').trim();
-      const api_key = (document.getElementById('cfg-api-key')?.value || '').trim() || currentConfig.api_key || '';
       if (!api_base) {
         alert("请先填写接口基址 (API Base)");
         return;
       }
       btnFetchModels.disabled = true;
       btnFetchModels.innerText = '探测中...';
+      const revision = settingsRevision;
       try {
         const res = await fetch('/api/fetch-models', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ api_base, api_key })
+          body: JSON.stringify({ api_base, ...keyUpdate() })
         });
         const data = await res.json();
+        if (revision !== settingsRevision) return;
         if (data.ok && data.models && data.models.length > 0) {
-          const curModel = modelSelectEl ? modelSelectEl.value : currentConfig.model;
-          const curVision = document.getElementById('cfg-vision-model-select')?.value || currentConfig.vision_model;
+          const curModel = selectedModel();
+          const curVision = document.getElementById('cfg-vision-model-select')?.value ?? currentConfig.vision_model;
           populateModelOptions(currentActiveProvider, curModel, curVision, data.models);
           updateStatus(`探测成功，已拉取 ${data.models.length} 个在线模型`);
         } else {
           alert(`未能自动获取模型列表: ${data.error || '远端未开放 /v1/models 标准接口'}`);
         }
       } catch (err) {
+        if (revision !== settingsRevision) return;
         alert(`探测请求异常: ${err.message}`);
       } finally {
         btnFetchModels.disabled = false;
@@ -4902,27 +4879,22 @@ function setupEventListeners() {
   }
 
   // 密码显示/隐藏切换
-  const btnToggleKey = document.getElementById('btn-toggle-key-visibility');
-  const apiKeyInput = document.getElementById('cfg-api-key');
   if (btnToggleKey && apiKeyInput) {
     btnToggleKey.onclick = () => {
       const isPassword = apiKeyInput.type === 'password';
       apiKeyInput.type = isPassword ? 'text' : 'password';
-      btnToggleKey.innerText = isPassword ? '显' : '隐';
+      btnToggleKey.innerText = isPassword ? '隐' : '显';
     };
   }
 
   // 连通性测试
   const btnTestConn = document.getElementById('btn-test-connection');
-  const testStatusEl = document.getElementById('cfg-test-status');
   if (btnTestConn && testStatusEl) {
     btnTestConn.onclick = async () => {
       const api_base = document.getElementById('cfg-api-base').value.trim();
-      let model = modelSelectEl ? modelSelectEl.value : 'gemini-3.8-flash-high';
-      if (model === '__custom__') {
-        model = (customInputEl?.value || '').trim() || 'gemini-3.8-flash-high';
-      }
-      const api_key = (apiKeyInput?.value || '').trim() || currentConfig.api_key || '';
+      const model = selectedModel();
+      if (!model) return alert('请填写主模型名称');
+      const revision = settingsRevision;
       const temperature = parseFloat(tempSlider?.value || '0.3');
 
       if (!api_base) {
@@ -4942,18 +4914,15 @@ function setupEventListeners() {
         const res = await fetch('/api/test-connection', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ api_base, api_key, model, temperature })
+          body: JSON.stringify({ api_base, ...keyUpdate(), model, temperature })
         });
         const data = await res.json();
+        if (revision !== settingsRevision) return;
         if (data.ok) {
           testStatusEl.style.background = 'rgba(16, 185, 129, 0.12)';
           testStatusEl.style.border = '1px solid rgba(16, 185, 129, 0.4)';
           testStatusEl.style.color = '#34d399';
           testStatusEl.innerText = `${data.message} (实测采样温度: ${temperature})`;
-          if (api_key && currentActiveProvider) {
-            saveProviderKey(currentActiveProvider, api_key);
-            updateProviderHintBar(currentActiveProvider);
-          }
         } else {
           testStatusEl.style.background = 'rgba(239, 68, 68, 0.12)';
           testStatusEl.style.border = '1px solid rgba(239, 68, 68, 0.4)';
@@ -4961,6 +4930,7 @@ function setupEventListeners() {
           testStatusEl.innerText = data.error;
         }
       } catch (err) {
+        if (revision !== settingsRevision) return;
         testStatusEl.style.background = 'rgba(239, 68, 68, 0.12)';
         testStatusEl.style.border = '1px solid rgba(239, 68, 68, 0.4)';
         testStatusEl.style.color = '#f87171';
@@ -4977,28 +4947,8 @@ function setupEventListeners() {
     const apiBase = currentConfig.api_base || 'http://127.0.0.1:8045/v1';
     document.getElementById('cfg-api-base').value = apiBase;
 
-    // 智能识别服务商
-    let matchedPKey = 'localproxy';
-    for (const [pk, p] of Object.entries(PROVIDER_PRESETS)) {
-      if (apiBase.includes(p.api_base.replace(/\/+$/, ''))) {
-        matchedPKey = pk;
-        break;
-      }
-    }
-    currentActiveProvider = matchedPKey;
-
-    const savedKeys = getSavedProviderKeys();
-    if (apiKeyInput) {
-      if (savedKeys[matchedPKey]) {
-        apiKeyInput.value = savedKeys[matchedPKey];
-      } else if (currentConfig.api_key && currentConfig.api_key !== 'sk-antigravity') {
-        apiKeyInput.value = currentConfig.api_key;
-      } else if (PROVIDER_PRESETS[matchedPKey]?.defaultKey) {
-        apiKeyInput.value = PROVIDER_PRESETS[matchedPKey].defaultKey;
-      } else {
-        apiKeyInput.value = '';
-      }
-    }
+    const matchedPKey = matchingProvider(apiBase);
+    resetKeyInput();
 
     // 动态渲染专属模型
     const model = currentConfig.model || 'gemini-3.8-flash-high';
@@ -5013,7 +4963,7 @@ function setupEventListeners() {
       updateTempSemanticHint(t);
     }
 
-    if (testStatusEl) testStatusEl.style.display = 'none';
+    invalidateProbeResults();
 
     updatePresetButtonsState(apiBase);
     settingsModal.style.display = 'flex';
@@ -5025,31 +4975,25 @@ function setupEventListeners() {
   const btnStatusPill = document.getElementById('btn-status-pill');
   if (btnStatusPill) btnStatusPill.onclick = openSettingsHandler;
 
-  document.getElementById('btn-close-settings').onclick = () => {
+  function closeSettings() {
+    invalidateProbeResults();
+    resetKeyInput();
     settingsModal.style.display = 'none';
-  };
+  }
+  document.getElementById('btn-close-settings').onclick = closeSettings;
+  document.getElementById('btn-cancel-settings').onclick = closeSettings;
 
-  document.getElementById('btn-cancel-settings').onclick = () => {
-    settingsModal.style.display = 'none';
-  };
-
-  document.getElementById('btn-save-settings').onclick = async () => {
+  const btnSaveSettings = document.getElementById('btn-save-settings');
+  btnSaveSettings.onclick = async () => {
     const api_base = document.getElementById('cfg-api-base').value.trim();
-    let model = modelSelectEl ? modelSelectEl.value : 'deepseek-ai/DeepSeek-V4-Pro';
-    if (model === '__custom__') {
-      model = (customInputEl?.value || '').trim() || 'deepseek-ai/DeepSeek-V4-Pro';
-    }
+    const model = selectedModel();
+    if (!model) return alert('请填写主模型名称');
+    if (!api_base) return alert('请填写接口基址');
     const vision_model = (document.getElementById('cfg-vision-model-select')?.value || '').trim();
-    const api_key = (apiKeyInput?.value || '').trim();
     const temperature = parseFloat(tempSlider?.value || '0.3');
-
-    // 记忆该服务商的 Key
-    if (currentActiveProvider && api_key) {
-      saveProviderKey(currentActiveProvider, api_key);
-    }
-
-    const payload = { api_base, model, vision_model, temperature };
-    if (api_key) payload.api_key = api_key;
+    const payload = { api_base, model, vision_model, temperature, ...keyUpdate() };
+    const revision = settingsRevision;
+    btnSaveSettings.disabled = true;
 
     try {
       const res = await fetch('/api/config', {
@@ -5064,10 +5008,15 @@ function setupEventListeners() {
         const inquiryModelEl = document.getElementById('inquiry-model-name');
         if (inquiryModelEl) inquiryModelEl.innerText = currentConfig.model;
         if (selectedNodeId) updateContextInspector();
-        settingsModal.style.display = 'none';
+        if (revision === settingsRevision) closeSettings();
+        else refreshKeyStatus();
+      } else {
+        throw new Error(d.error || '配置未生效');
       }
     } catch (e) {
       alert("保存失败: " + e.message);
+    } finally {
+      btnSaveSettings.disabled = false;
     }
   };
 
@@ -5204,7 +5153,7 @@ function setupEventListeners() {
       if (sidebar && sidebar.classList.contains('open')) closeSidebar();
       if (cardModal && cardModal.style.display === 'flex') cardModal.style.display = 'none';
       if (inquiryModal && inquiryModal.style.display === 'flex') inquiryModal.style.display = 'none';
-      if (settingsModal && settingsModal.style.display === 'flex') settingsModal.style.display = 'none';
+      if (settingsModal && settingsModal.style.display === 'flex') closeSettings();
       const codeModal = document.getElementById('code-modal');
       if (codeModal && codeModal.style.display === 'flex') closeCodeModal();
     }
@@ -5305,7 +5254,7 @@ function showPortInPopover(targetId, clientX, clientY) {
       e.stopPropagation();
       pushGraphHistory();
       const edgesToDelete = incoming.map(ed => ed.id);
-      edgesToDelete.forEach(id => deleteEdge(id));
+      deleteEdges(new Set(edgesToDelete));
       closePortPopover();
       showToastNotification(`已剪断该节点的全部 ${edgesToDelete.length} 条流入依赖`, () => undoGraph());
     });
@@ -5540,15 +5489,9 @@ function initSelectionToolbar() {
       y: posY
     };
 
-    graph.nodes.push(newMat);
-    if (sourceNode) {
-      graph.edges.push({
-        id: `e_${newId}_${sourceNode.id}`,
-        source: newId,
-        target: sourceNode.id,
-        kind: 'dashed'
-      });
-    }
+    if (!appendGraphNode(newMat, sourceNode && {
+      id: `e_${newId}_${sourceNode.id}`, source: newId, target: sourceNode.id, kind: 'dashed'
+    })) return;
 
     saveGraph();
     renderNodes();
@@ -5703,70 +5646,65 @@ function openCardFullscreen(node) {
   modal.style.display = 'flex';
 }
 
-// Sugiyama 拓扑自动分层排布（一键理牌与防重叠）
+// Sugiyama 拓扑自动分层排布
+let layoutFrame = 0;
 function applySugiyamaLayout(autoFit = true) {
-  if (!graph.nodes || graph.nodes.length === 0) {
+  if (!graph.nodes.length) {
     updateStatus("当前画布无节点可整理");
     return;
   }
-  updateStatus("正在执行 Sugiyama 拓扑自动分层排布...");
+  const domHeightsMap = Object.create(null);
+  const domWidthsMap = Object.create(null);
+  for (const [id, el] of nodeElements) {
+    domHeightsMap[id] = el.offsetHeight;
+    domWidthsMap[id] = el.offsetWidth;
+  }
 
-  const domHeightsMap = {};
-  const domWidthsMap = {};
-  graph.nodes.forEach(n => {
-    const el = document.querySelector(`.node[data-id="${n.id}"]`);
-    if (el) {
-      domHeightsMap[n.id] = el.offsetHeight;
-      domWidthsMap[n.id] = el.offsetWidth;
-    }
-  });
-
-  const layoutResult = calculateSugiyamaLayout(graph.nodes, graph.edges, {
-    nodeWidth: 360,
-    hGap: 140,
-    vGap: 38,
-    startX: 60,
-    startY: 60,
-    domHeightsMap,
-    domWidthsMap
-  });
-
-  const positions = layoutResult.positions;
+  let positions;
+  try {
+    ({ positions } = calculateSugiyamaLayout(graph.nodes, graph.edges, {
+      hGap: 140, vGap: 38, domHeightsMap, domWidthsMap
+    }));
+  } catch (error) {
+    showDagError(error);
+    return;
+  }
+  cancelAnimationFrame(layoutFrame);
+  const layoutGraph = graph;
+  updateStatus('正在整理图谱…');
   graph.nodes.forEach(n => {
     const pos = positions[n.id];
-    if (pos) {
-      n.x = pos.x;
-      n.y = pos.y;
-      const el = document.querySelector(`.node[data-id="${n.id}"]`);
-      if (el) {
-        el.classList.add('smooth-moving');
-        el.style.left = `${n.x}px`;
-        el.style.top = `${n.y}px`;
-      }
+    n.x = pos.x;
+    n.y = pos.y;
+    const el = nodeElements.get(n.id);
+    if (el) {
+      el.classList.add('smooth-moving');
+      el.style.left = `${n.x}px`;
+      el.style.top = `${n.y}px`;
     }
   });
+  saveGraph();
 
-  let startAnimTime = performance.now();
+  const startAnimTime = performance.now();
   function animateEdges() {
-    renderEdges();
+    if (graph !== layoutGraph) return;
+    updateConnectedEdges();
     if (performance.now() - startAnimTime < 380) {
-      requestAnimationFrame(animateEdges);
+      layoutFrame = requestAnimationFrame(animateEdges);
     } else {
-      document.querySelectorAll('.node.smooth-moving').forEach(el => el.classList.remove('smooth-moving'));
-      renderEdges();
-      saveGraph();
+      for (const el of nodeElements.values()) el.classList.remove('smooth-moving');
       if (autoFit) fitView();
       updateStatus("拓扑已自动规整为因果分层网络");
     }
   }
-  requestAnimationFrame(animateEdges);
+  layoutFrame = requestAnimationFrame(animateEdges);
 }
 
 // 自动全景居中适配视口（防右侧抽屉遮挡）
 function fitView() {
   if (!graph.nodes || graph.nodes.length === 0) return;
   const isDrawerOpen = drawer.classList.contains('open');
-  const drawerW = isDrawerOpen ? 440 : 0;
+  const drawerW = isDrawerOpen ? drawer.offsetWidth : 0;
   const availW = window.innerWidth - drawerW - 60;
   const availH = window.innerHeight - 54 - 60;
 
@@ -5774,8 +5712,9 @@ function fitView() {
   graph.nodes.forEach(n => {
     minX = Math.min(minX, n.x);
     minY = Math.min(minY, n.y);
-    maxX = Math.max(maxX, n.x + 360);
-    maxY = Math.max(maxY, n.y + 240);
+    const el = nodeElements.get(n.id);
+    maxX = Math.max(maxX, n.x + (el?.offsetWidth || n.width || 360));
+    maxY = Math.max(maxY, n.y + (el?.offsetHeight || 240));
   });
 
   const graphW = Math.max(100, maxX - minX);
@@ -5800,9 +5739,13 @@ function updateZoomIndicator() {
 
 function deleteNode(id) {
   if (confirm(`确定删除节点 #${id} 吗？`)) {
+    graphHistory.length = 0;
     graph.nodes = graph.nodes.filter(n => n.id !== id);
     graph.edges = graph.edges.filter(e => e.source !== id && e.target !== id);
-    if (selectedNodeId === id) selectedNodeId = null;
+    if (selectedNodeId === id) {
+      selectedNodeId = null;
+      updateContextInspector();
+    }
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());
@@ -5810,11 +5753,15 @@ function deleteNode(id) {
 }
 
 function deleteEdge(id) {
-  graph.edges = graph.edges.filter(e => e.id !== id);
+  deleteEdges(new Set([id]));
+}
+
+function deleteEdges(ids) {
+  graph.edges = graph.edges.filter(e => !ids.has(e.id));
   saveGraph();
   renderEdges();
   if (selectedNodeId) updateContextInspector();
-  updateStatus("连线已剪除，上下文已物理阻断！");
+  updateStatus('已删除连线并更新上下文');
 }
 
 function updateStatus(text) {
@@ -5898,24 +5845,23 @@ function highlightCode(code, lang = 'c') {
   return str;
 }
 
-window.copyRawCodeBlock = function(btn, event) {
-  if (event) event.stopPropagation();
-  const wrapper = btn.closest('.code-block-wrapper');
-  if (!wrapper) return;
-  const stash = wrapper.querySelector('.raw-code-stash');
-  const text = stash ? stash.value : wrapper.querySelector('.code-pre').innerText;
-  navigator.clipboard.writeText(text).then(() => {
-    const old = btn.innerText;
-    btn.innerText = '已复制';
+document.addEventListener('click', async event => {
+  const btn = event.target.closest('button[data-copy-markdown]');
+  if (!btn) return;
+  const stash = btn.closest('.code-block-wrapper')?.querySelector('.raw-code-stash');
+  if (!stash) return;
+  try {
+    await navigator.clipboard.writeText(stash.textContent);
+    btn.textContent = '已复制';
     btn.style.color = '#34d399';
     setTimeout(() => {
-      btn.innerText = old;
+      btn.textContent = '复制';
       btn.style.color = '';
     }, 1500);
-  }).catch(() => {
+  } catch {
     alert("复制失败，请手动选择复制。");
-  });
-};
+  }
+});
 
 window.copySnippetText = function(nodeId, event) {
   if (event) event.stopPropagation();
@@ -6034,132 +5980,7 @@ function formatDisassemblyHtml(disasm) {
 }
 
 function renderMarkdown(text) {
-  if (!text) return '';
-
-  const codeBlocks = [];
-  const inlineCodes = [];
-  const mathTokens = [];
-
-  // 1. 优先提取并隔离块级代码: ```lang\n...\n``` (防止 * / _ / $ 误转)
-  let processed = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (match, lang, code) => {
-    const id = `@@FENCEDCODE_${codeBlocks.length}@@`;
-    codeBlocks.push({ lang: lang || 'c', code });
-    return id;
-  });
-
-  // 2. 提取并隔离行内代码: `...`
-  processed = processed.replace(/`([^`\n]+?)`/g, (match, code) => {
-    const id = `@@INLINECODE_${inlineCodes.length}@@`;
-    inlineCodes.push(code);
-    return id;
-  });
-
-  // 3. 提取并预渲染块级公式: $$...$$ 或 \[...\]
-  processed = processed
-    .replace(/\$\$([\s\S]+?)\$\$/g, (match, expr) => {
-      const id = `@@KATEXDISP${mathTokens.length}@@`;
-      let rendered = match;
-      if (window.katex) {
-        try {
-          rendered = `<div class="math-display">${window.katex.renderToString(expr.trim(), { displayMode: true, throwOnError: false })}</div>`;
-        } catch (e) {
-          console.warn(e);
-        }
-      }
-      mathTokens.push({ id, html: rendered });
-      return id;
-    })
-    .replace(/\\\[([\s\S]+?)\\\]/g, (match, expr) => {
-      const id = `@@KATEXDISP${mathTokens.length}@@`;
-      let rendered = match;
-      if (window.katex) {
-        try {
-          rendered = `<div class="math-display">${window.katex.renderToString(expr.trim(), { displayMode: true, throwOnError: false })}</div>`;
-        } catch (e) {
-          console.warn(e);
-        }
-      }
-      mathTokens.push({ id, html: rendered });
-      return id;
-    });
-
-  // 4. 提取并预渲染行内公式: $...$ 或 \(...\)
-  processed = processed
-    .replace(/\\\(([\s\S]+?)\\\)/g, (match, expr) => {
-      const id = `@@KATEXINL${mathTokens.length}@@`;
-      let rendered = match;
-      if (window.katex) {
-        try {
-          rendered = window.katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false });
-        } catch (e) {
-          console.warn(e);
-        }
-      }
-      mathTokens.push({ id, html: rendered });
-      return id;
-    })
-    .replace(/(?<!\\)\$([^\$\n]+?)(?<!\\)\$/g, (match, expr) => {
-      if (/^\s*\d+([.,]\d+)?\s*$/.test(expr)) return match;
-      const id = `@@KATEXINL${mathTokens.length}@@`;
-      let rendered = match;
-      if (window.katex) {
-        try {
-          rendered = window.katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false });
-        } catch (e) {
-          console.warn(e);
-        }
-      }
-      mathTokens.push({ id, html: rendered });
-      return id;
-    });
-
-  // 5. 执行 marked Markdown 解析（@@...@@ 绝不会被 marked 误判为粗体、斜体或指针转义）
-  let html = processed;
-  if (window.marked && typeof window.marked.parse === 'function') {
-    try {
-      html = window.marked.parse(processed, {
-        breaks: true,
-        gfm: true
-      });
-    } catch (e) {
-      console.warn("Markdown parse error:", e);
-      html = escapeHtml(processed).replace(/\n/g, '<br/>');
-    }
-  } else {
-    html = escapeHtml(processed).replace(/\n/g, '<br/>');
-  }
-
-  // 6. 还原块级代码与语法高亮
-  codeBlocks.forEach(({ lang, code }, idx) => {
-    const id = `@@FENCEDCODE_${idx}@@`;
-    const snippetId = `snippet_${Date.now()}_${idx}`;
-    const highlighted = highlightCode(code.trim(), lang);
-    const codeHtml = `
-      <div class="code-block-wrapper" id="${snippetId}">
-        <div class="code-block-header">
-          <span class="code-lang-tag">${escapeHtml((lang || 'code').toUpperCase())}</span>
-          <button class="code-copy-btn" onclick="copyRawCodeBlock(this, event)">复制</button>
-        </div>
-        <pre class="code-pre"><code>${highlighted}</code></pre>
-        <textarea class="raw-code-stash" style="display: none;">${escapeHtml(code)}</textarea>
-      </div>
-    `;
-    html = html.split(id).join(codeHtml);
-  });
-
-  // 7. 还原行内代码
-  inlineCodes.forEach((code, idx) => {
-    const id = `@@INLINECODE_${idx}@@`;
-    const inlineHtml = `<code class="inline-code-badge">${escapeHtml(code)}</code>`;
-    html = html.split(id).join(inlineHtml);
-  });
-
-  // 8. 将预渲染好的 KaTeX 纯净 HTML 节点安全还原回流
-  mathTokens.forEach(({ id, html: mathHtml }) => {
-    html = html.split(id).join(mathHtml);
-  });
-
-  return html;
+  return renderSafeMarkdown(text, highlightCode);
 }
 
 function escapeHtml(str) {
@@ -6167,4 +5988,7 @@ function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-init();
+document.body.inert = true;
+init().catch(error => {
+  alert(`工作区载入失败，请检查服务和本地数据后刷新。\n${error.message}`);
+}).finally(() => { document.body.inert = !workspace; });

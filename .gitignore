@@ -10,6 +10,12 @@ env/
 .env
 config.json
 
+# Runtime data. Existing checked-in examples remain available for migration.
+/.axiomflow/
+/sessions/*.json
+/public/materials/*
+.saving-*
+
 # Temporary test files & logs
 crop_inspect.png
 *.log

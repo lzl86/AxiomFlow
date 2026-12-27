@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildDag, DagError, focusedNodeIds, planConnection } from '../public/dag.js';
+import { walkUpAncestors, partitionContext, compilePrompt } from '../public/context_compiler.js';
+import { calculateSugiyamaLayout } from '../public/sugiyama_layout.js';
+
+const node = (id, fields = {}) => ({ id, kind: 'question', question: id, ...fields });
+const edge = (source, target, id = source + '-' + target, kind = 'solid') =>
+  ({ id, source, target, kind });
+const ids = nodes => nodes.map(n => n.id);
+
+test('new connections and rewires validate the proposed graph before editing', () => {
+  const nodes = [node('a'), node('b'), node('c'), node('d')];
+  const edges = Object.freeze([Object.freeze(edge('a', 'b')), Object.freeze(edge('b', 'c'))]);
+  for (const candidate of [
+    edge('c', 'a', 'new', 'dashed'), edge('a', 'b', 'new'), edge('a', 'a'),
+    edge('c', 'missing'), edge('c', 'd', edges[0].id)
+  ]) {
+    assert.throws(() => planConnection(nodes, edges, candidate), DagError);
+  }
+  const previous = edges[1];
+  assert.throws(() => planConnection(nodes, edges, { ...previous, target: 'a' }, previous), /循环/);
+  assert.throws(() => planConnection(nodes, edges, edge('b', 'd'), { ...previous }), /变更/);
+  const next = planConnection(nodes, edges, { ...previous, target: 'd' }, previous);
+  assert.deepEqual(next, [edges[0], edge('b', 'd', previous.id)]);
+  assert.equal(previous.target, 'c');
+  assert.throws(() => planConnection(nodes, next, { ...next[0], target: 'd', source: 'b' }, next[0]), /已存在/);
+});
+
+test('validation rejects missing IDs, duplicate IDs, invalid rows and malformed lists', () => {
+  for (const bad of [null, {}, 1, undefined, '', '  ', []]) {
+    assert.throws(() => buildDag([node(bad)], []), DagError);
+    assert.throws(() => buildDag([node('a'), node('b')], [{ ...edge('a', 'b'), id: bad }]), DagError);
+  }
+  assert.throws(() => buildDag(null, []), DagError);
+  assert.throws(() => buildDag([node('a'), node('a')], []), DagError);
+  assert.throws(() => buildDag([], [null]), DagError);
+  assert.throws(() => partitionContext('missing', [], []), DagError);
+});
+
+test('a legacy cycle reports an edge on the cycle, not a blocked descendant', () => {
+  const nodes = [node('tail'), node('a'), node('b')];
+  const edges = [edge('a', 'tail'), edge('a', 'b'), edge('b', 'a')];
+  assert.throws(() => buildDag(nodes, edges), error =>
+    error instanceof DagError && [edges[1], edges[2]].includes(error.edge));
+  assert.throws(() => calculateSugiyamaLayout(nodes, edges), /循环/);
+  assert.throws(() => partitionContext('tail', nodes, edges), /循环/);
+  assert.equal(focusedNodeIds('tail', edges).size, 3);
+});
+
+test('ancestor order and isolation survive a diamond, dashed reference and disconnected branch', () => {
+  const nodes = [
+    node('paper', { kind: 'material', excerpt: 'raw passage', citation: 'P.7' }),
+    node('code', { kind: 'source_code', code: 'return 0;' }),
+    node('probe', { kind: 'hardware_probe', registers: { rax: '42' } }),
+    node('left', { response: 'left answer' }), node('right', { response: 'right answer' }),
+    node('question'), node('sibling'), node('child')
+  ];
+  const edges = [
+    edge('paper', 'left'), edge('paper', 'right'), edge('left', 'question'),
+    edge('right', 'question', 'ref', 'dashed'), edge('code', 'left'), edge('probe', 'question'),
+    edge('left', 'sibling'), edge('question', 'child')
+  ];
+  const walk = walkUpAncestors('question', nodes, edges);
+  assert.deepEqual(ids(walk.ordered), ['paper', 'code', 'left', 'right', 'probe', 'question']);
+  assert.equal(walk.visitedEdgeIds.size, 6);
+  const focus = focusedNodeIds('question', edges);
+  assert.ok(focus.has('child') && !focus.has('sibling'));
+  const p = partitionContext('question', nodes, edges);
+  assert.deepEqual(ids(p.materials), ['paper']);
+  assert.deepEqual(ids(p.codes), ['code']);
+  assert.deepEqual(ids(p.probes), ['probe']);
+  assert.deepEqual(ids(p.references), ['right']);
+  assert.deepEqual(ids(p.chainTurns), ['left']);
+  const { fullText, fingerprint } = compilePrompt(p);
+  assert.match(fullText, /P\.7/);
+  assert.match(fullText, /rax = 42/);
+  assert.equal(fullText.match(/raw passage/g).length, 1);
+  assert.doesNotMatch(fullText, /sibling|child|undefined/);
+  assert.equal(compilePrompt(p).fingerprint, fingerprint);
+  const pruned = compilePrompt(partitionContext('question', nodes, edges.filter(e => e.source !== 'left')));
+  assert.doesNotMatch(pruned.fullText, /left answer|return 0/);
+  assert.match(pruned.fullText, /right answer/);
+});
+
+test('pending answers and explicitly emptied excerpts never revive old content', () => {
+  const nodes = [
+    node('a', { response: 'old answer', status: 'pending' }),
+    node('b', { response: 'old answer', status: 'generating' }),
+    node('c', { kind: 'material', excerpt: '', content: 'old excerpt' }), node('d')
+  ];
+  const p = partitionContext('d', nodes, [edge('a', 'd'), edge('b', 'd', 'r', 'dashed'), edge('c', 'd')]);
+  assert.doesNotMatch(compilePrompt(p).fullText, /old answer|old excerpt/);
+});
+
+test('system prompts require specific keywords or connected systems evidence', () => {
+  const prompt = q => compilePrompt(partitionContext('a', [node('a', { question: q })], [])).fullText;
+  for (const q of ['evaluation', 'retrieval', 'forklift', '光学中的微观机理', '微观机制']) {
+    assert.doesNotMatch(prompt(q), /底层微观机制与时序深度推导要求/);
+  }
+  for (const q of ['fork()', 'SIGCHLD', '寄存器', 'race conditions']) {
+    assert.match(prompt(q), /底层微观机制与时序深度推导要求/);
+  }
+});
+
+test('layout respects measured dimensions and independent parallel nodes', () => {
+  const nodes = [node('a'), node('b'), node('c'), node('__proto__')];
+  const edges = [edge('a', 'c'), edge('b', 'c'), edge('c', '__proto__')];
+  const { positions: p, bounds } = calculateSugiyamaLayout(nodes, edges, {
+    domHeightsMap: { a: 450 }, domWidthsMap: { a: 720 }, vGap: 12, hGap: 20
+  });
+  assert.ok(p.b.y >= p.a.y + 450 + 12);
+  assert.ok(p.c.x >= p.a.x + 720 + 20);
+  assert.ok(p.__proto__.x >= p.c.x + p.c.width + 20);
+  assert.equal(bounds.maxX, p.__proto__.x + p.__proto__.width);
+  assert.equal(bounds.width, bounds.maxX - bounds.minX);
+});
+
+test('deep reverse-ordered graphs have no recursion or repeated relaxation limit', () => {
+  const nodes = Array.from({ length: 20_000 }, (_, i) => node(String(i)));
+  const edges = nodes.slice(1).map((n, i) => edge(String(i), n.id)).reverse();
+  const { ordered } = walkUpAncestors('19999', nodes, edges);
+  assert.deepEqual(ids(ordered), ids(nodes));
+  const { positions } = calculateSugiyamaLayout(nodes, edges);
+  assert.ok(positions['19999'].x > positions['19998'].x);
+  assert.throws(() => buildDag(nodes, [...edges, edge('19999', '0')]), /循环/);
+});

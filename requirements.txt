@@ -1,0 +1,2 @@
+# PDF neighborhood extraction and server-side outline parsing.
+pypdf>=6.18,<7

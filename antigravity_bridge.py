@@ -23,7 +23,7 @@ import time
 import argparse
 import urllib.request
 import urllib.error
-from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 # Windows console encoding guard
 if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
@@ -33,25 +33,27 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-BASE_DIR = Path(__file__).resolve().parent
-GRAPH_FILE = BASE_DIR / "graph.json"
-DEFAULT_API_URL = "http://localhost:8765/api/probe/gdb-dump"
+DEFAULT_API_URL = f"http://127.0.0.1:{os.environ.get('PORT', '8765')}/api/probe/gdb-dump"
 
-def load_graph():
-    if not GRAPH_FILE.exists():
-        return {"nodes": [], "edges": []}
-    try:
-        with open(GRAPH_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"nodes": [], "edges": []}
 
-def save_graph(graph):
-    with open(GRAPH_FILE, "w", encoding="utf-8") as f:
-        json.dump(graph, f, ensure_ascii=False, indent=2)
+def workspace_request(api_url, session_id=None, *, answer=None):
+    """Use the running server as the sole authority for graph changes."""
+    parts = urlsplit(api_url)
+    url = f"{parts.scheme}://{parts.netloc}/api/"
+    if answer is None:
+        query = "?" + urlencode({"sessionId": session_id}) if session_id else ""
+        request = urllib.request.Request(url + "graph" + query)
+    else:
+        request = urllib.request.Request(
+            url + "answer",
+            data=json.dumps(dict(answer, sessionId=session_id)).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
 
-def list_status():
-    graph = load_graph()
+
+def list_status(graph):
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
     print(f"[*] 当前画布共有 {len(nodes)} 个节点, {len(edges)} 条连线:")
@@ -68,8 +70,7 @@ def list_status():
     else:
         print("\n[OK] 所有节点均已处理完成。")
 
-def get_pending():
-    graph = load_graph()
+def get_pending(graph):
     for n in graph.get("nodes", []):
         if n.get("status") == "pending":
             print(json.dumps({
@@ -80,21 +81,6 @@ def get_pending():
             }, ensure_ascii=False, indent=2))
             return
     print(json.dumps({}, ensure_ascii=False))
-
-def set_answer(node_id, response_text):
-    graph = load_graph()
-    found = False
-    for n in graph.get("nodes", []):
-        if n.get("id") == node_id:
-            n["response"] = response_text
-            n["status"] = "done"
-            found = True
-            break
-    if found:
-        save_graph(graph)
-        print(f"[+] 节点 #{node_id} 已成功写入推理结果并标记为完成！")
-    else:
-        print(f"[-] 未找到节点 #{node_id}")
 
 def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
     """向本地 AxiomFlow 服务推送硬件探针快照"""
@@ -125,7 +111,7 @@ def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
         print(f"[-] 推送硬件探针异常: {e}")
         return False
 
-def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None):
+def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None, session_id=None):
     """模拟 CS:APP eval() 在 fork() 之后子进程断点的物理真实寄存器与内存快照"""
     payload = {
         "title": "GDB 断点探针 · eval.c:28 (0x400da2)",
@@ -170,7 +156,8 @@ def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None):
             "0x7fffffffe1d0:  0x00007fffffffe240  0x0000000000400da2"
         ),
         "notes": "fork() 返回子进程 (rax=0)，子进程即将恢复原信号掩码 prev_one 并执行 setpgid(0, 0)",
-        "targetNodeId": target_node_id
+        "targetNodeId": target_node_id,
+        "sessionId": session_id,
     }
     print("[*] 正在向 AxiomFlow 发送 CS:APP eval() 真实 GDB 断点探针...")
     return push_probe_to_server(payload, api_url)
@@ -253,18 +240,29 @@ def main():
     parser.add_argument("--target", type=str, help="指定连线的目标课题节点 ID (配合 --mock-csapp-eval 或 probe 使用)")
     parser.add_argument("--url", type=str, default=DEFAULT_API_URL, help="AxiomFlow 探针 API 地址")
 
+    parser.add_argument("--session", help="指定课题 ID，默认使用服务端活动课题")
     args = parser.parse_args()
 
-    if args.mock_csapp_eval:
-        push_mock_csapp_eval(api_url=args.url, target_node_id=args.target)
-    elif args.status:
-        list_status()
-    elif args.pending:
-        get_pending()
-    elif args.answer and args.node:
-        set_answer(args.node, args.answer)
-    else:
-        list_status()
+    try:
+        if args.mock_csapp_eval:
+            if not push_mock_csapp_eval(args.url, args.target, args.session):
+                parser.exit(1)
+        elif args.answer is not None:
+            if not args.node:
+                parser.error("--answer 需要同时指定 --node")
+            workspace_request(args.url, args.session, answer={"nodeId": args.node, "response": args.answer})
+            print(f"[+] 节点 #{args.node} 已成功写入推理结果。")
+        else:
+            graph = workspace_request(args.url, args.session)
+            if args.pending:
+                get_pending(graph)
+            else:
+                list_status(graph)
+    except urllib.error.HTTPError as exc:
+        parser.exit(1, f"课题服务请求失败 ({exc.code})。请核对课题和节点。\n")
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"无法读取课题服务，请检查 server.py 是否已启动。{exc}\n")
+
 
 if __name__ == "__main__":
     main()

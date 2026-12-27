@@ -1,0 +1,267 @@
+"""File-backed workspace for a single local ThreadingHTTPServer.
+
+The index owns membership and the last opened session. Each graph is authoritative
+for its own data. File operations share a lock; model/network I/O never holds it.
+"""
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from graph_validation import validate_graph
+
+
+class SessionError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def atomic_write_json(path, data):
+    """Replace a complete JSON document, even on Windows. Preserve the old file on failure."""
+    path = Path(path)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".saving-", delete=False
+    )
+    try:
+        with tmp:
+            json.dump(data, tmp, ensure_ascii=False, allow_nan=False, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def read_json(path):
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict):
+            raise ValueError()
+        return data
+    except (OSError, ValueError) as exc:
+        raise SessionError(f"无法读取 {path.name}，请检查文件或恢复备份。", 500) from exc
+
+
+def file_version(path):
+    # Atomic replacement changes file identity even on coarse timestamp filesystems.
+    try:
+        stat = path.stat()
+    except FileNotFoundError as exc:
+        raise SessionError("课题文件缺失，请检查数据目录。", 500) from exc
+    return {"revision": f"{stat.st_ino:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}",
+            "mtime": stat.st_mtime}
+
+
+def node_by_id(graph, node_id):
+    for node in graph["nodes"]:
+        if node.get("id") == node_id:
+            return node
+    raise SessionError("节点不存在或已删除。", 404)
+
+
+def _title(value):
+    if not isinstance(value, str) or not value.strip():
+        raise SessionError("标题不能为空。")
+    return value.strip()
+
+
+def _session_path(directory, sid):
+    if not isinstance(sid, str) or not re.fullmatch(r"session_[A-Za-z0-9_-]{1,96}", sid):
+        raise SessionError("课题 ID 无效。")
+    path = directory / (sid + ".json")
+    if path.is_symlink() or path.resolve().parent != directory.resolve():
+        raise SessionError("课题文件不在存储目录中。")
+    return path
+
+
+def _index_at(path):
+    idx = read_json(path)
+    sessions = idx.get("sessions")
+    if not isinstance(sessions, list) or not sessions:
+        raise SessionError("课题索引为空或损坏。", 500)
+    seen = set()
+    for entry in sessions:
+        sid = entry.get("id") if isinstance(entry, dict) else None
+        _session_path(path.parent, sid)
+        if sid in seen or not isinstance(entry.get("title"), str):
+            raise SessionError("课题索引包含重复编号或无效标题。", 500)
+        seen.add(sid)
+    if idx.get("activeId") not in seen:
+        raise SessionError("活动课题未登记。", 500)
+    return idx
+
+
+def _read_graph(path):
+    graph = read_json(path)
+    if not all(isinstance(graph.get(key), list) for key in ("nodes", "edges")):
+        raise SessionError(f"{path.name} 图谱格式损坏，已停止载入。", 500)
+    return graph
+
+
+class SessionStore:
+    def __init__(self, directory, legacy_root=None):
+        self.directory = Path(directory)
+        self.index = self.directory / "index.json"
+        self.legacy_root = Path(legacy_root) if legacy_root else None
+        self._lock = threading.RLock()
+        self._counts = {}
+
+    def initialize(self):
+        """Import once. Publish the index last so an interrupted import can resume."""
+        with self._lock:
+            self.directory.mkdir(exist_ok=True, parents=True)
+            if self.index.exists():
+                _index_at(self.index)
+                return
+            old = self.legacy_root
+            if old and (old / "sessions" / "index.json").exists():
+                src = old / "sessions"
+                idx = _index_at(src / "index.json")
+                for entry in idx["sessions"]:
+                    sid = entry["id"]
+                    graph = _read_graph(_session_path(src, sid))
+                    self._seed(sid, graph)
+            else:
+                sid = "session_default"
+                graph = {"nodes": [], "edges": [], "annotations": []}
+                if old and (old / "graph.json").exists():
+                    graph = _read_graph(old / "graph.json")
+                self._seed(sid, graph)
+                title = graph.get("project") or next(
+                    (n["title"] for n in graph["nodes"] if n.get("title")), "新研究课题")
+                idx = {"activeId": sid, "sessions": [self._metadata(sid, title, graph)]}
+            atomic_write_json(self.index, idx)
+
+    def _seed(self, sid, graph):
+        dest = _session_path(self.directory, sid)
+        if dest.exists():
+            if _read_graph(dest) != graph:
+                raise SessionError("发现未登记的课题数据，已停止导入以避免覆盖。", 500)
+        else:
+            atomic_write_json(dest, graph)
+
+    @staticmethod
+    def _metadata(sid, title, graph):
+        now = time.time_ns() // 1_000_000
+        return {"id": sid, "title": title, "createdAt": now, "updatedAt": now,
+                "nodeCount": len(graph["nodes"])}
+
+    def _lookup(self, sid=None):
+        idx = _index_at(self.index)
+        if sid is None:
+            sid = idx["activeId"]
+        path = _session_path(self.directory, sid)
+        entry = next((e for e in idx["sessions"] if e["id"] == sid), None)
+        if entry is None:
+            raise SessionError("课题不存在或已删除。", 404)
+        return idx, entry, path
+
+    def list_sessions(self):
+        with self._lock:
+            idx = _index_at(self.index)
+            for entry in idx["sessions"]:
+                sid = entry["id"]
+                path = _session_path(self.directory, sid)
+                try:
+                    version = file_version(path)
+                    if self._counts.get(sid, (None,))[0] != version["revision"]:
+                        self._counts[sid] = version["revision"], len(_read_graph(path)["nodes"])
+                    entry["nodeCount"] = self._counts[sid][1]
+                    entry["updatedAt"] = int(version["mtime"] * 1000)
+                except SessionError:
+                    entry["unavailable"] = True
+            return idx
+
+    def create(self, title):
+        title = _title(title)
+        with self._lock:
+            idx = _index_at(self.index)
+            uid = uuid.uuid4().hex
+            sid = "session_" + uid
+            graph = {"version": "1.0.0", "project": title, "annotations": [], "edges": [],
+                     "nodes": [{"id": "n_q_" + uid, "kind": "question", "title": title,
+                                "question": "", "response": "", "status": "idle",
+                                "x": 240, "y": 160}]}
+            entry = self._metadata(sid, title, graph)
+            self._seed(sid, graph)
+            idx["sessions"].insert(0, entry)
+            idx["activeId"] = sid
+            atomic_write_json(self.index, idx)
+            return {"activeId": sid, "session": entry}
+
+    def switch(self, sid):
+        with self._lock:
+            idx, entry, path = self._lookup(sid)
+            _read_graph(path)
+            idx["activeId"] = sid
+            atomic_write_json(self.index, idx)
+            return {"activeId": sid, "session": entry}
+
+    def rename(self, sid, title):
+        with self._lock:
+            idx, entry, _ = self._lookup(sid)
+            entry["title"] = _title(title)
+            entry["updatedAt"] = time.time_ns() // 1_000_000
+            atomic_write_json(self.index, idx)
+            return {"session": entry}
+
+    def delete(self, sid):
+        with self._lock:
+            idx, entry, path = self._lookup(sid)
+            if len(idx["sessions"]) <= 1:
+                raise SessionError("至少需要保留一个研究课题。")
+            idx["sessions"].remove(entry)
+            if idx["activeId"] == sid:
+                idx["activeId"] = idx["sessions"][0]["id"]
+                _read_graph(_session_path(self.directory, idx["activeId"]))
+            atomic_write_json(self.index, idx)
+            self._counts.pop(sid, None)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                idx["warning"] = "已从列表删除，但磁盘文件未能清理。"
+            return idx
+
+    def version(self, sid):
+        with self._lock:
+            return file_version(self._lookup(sid)[2])
+
+    def read(self, sid):
+        with self._lock:
+            _, entry, path = self._lookup(sid)
+            graph = _read_graph(path)
+            graph["project"] = entry["title"]
+            return entry["id"], graph, file_version(path)
+
+    def save(self, sid, graph, revision):
+        if not revision:
+            raise SessionError("保存缺少版本号，请刷新后重试。", 428)
+        with self._lock:
+            _, entry, path = self._lookup(sid)
+            if revision != file_version(path)["revision"]:
+                raise SessionError("课题已在其他位置更新，请合并改动。", 409)
+            graph["project"] = entry["title"]
+            return self._write(path, graph)
+
+    def mutate(self, sid, change):
+        """Apply a small edit to the newest data, independent of unrelated saves."""
+        with self._lock:
+            _, _, path = self._lookup(sid)
+            graph = _read_graph(path)
+            result = change(graph)
+            return result, self._write(path, graph)
+
+    @staticmethod
+    def _write(path, graph):
+        validate_graph(graph)
+        if not isinstance(graph.get("annotations", []), list):
+            raise SessionError("批注必须为列表。")
+        atomic_write_json(path, graph)
+        return file_version(path)
