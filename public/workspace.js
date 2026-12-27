@@ -21,10 +21,18 @@ function mergeValue(base, local, remote, label) {
   throw new Error(`“${label}”在两处同时修改，已暂停自动保存。请先导出本地副本。`);
 }
 
-function mergeFields(base, local, remote) {
+function mergeFields(base, local, remote, collection) {
   const keys = new Set([...Object.keys(local), ...Object.keys(remote)]);
   const result = {};
   for (const key of keys) {
+    // Editing a note and changing its learning status both touch this
+    // derived field. Keep the later timestamp, but still check the edits.
+    if (collection === 'annotations' && key === 'updatedAt' &&
+        typeof local[key] === 'string' && typeof remote[key] === 'string' &&
+        Number.isFinite(Date.parse(local[key])) && Number.isFinite(Date.parse(remote[key]))) {
+      result.updatedAt = Date.parse(local[key]) > Date.parse(remote[key]) ? local[key] : remote[key];
+      continue;
+    }
     const value = mergeValue(base[key], local[key], remote[key], key);
     if (value !== undefined) Object.defineProperty(result, key, {
       value, enumerable: true, configurable: true, writable: true
@@ -45,7 +53,7 @@ function mergeRecords(base, local, remote, label) {
   for (const id of new Set([...maps[1].keys(), ...maps[2].keys()])) {
     const [before, ours, theirs] = maps.map(map => map.get(id));
     const record = before && ours && theirs
-      ? mergeFields(before, ours, theirs)
+      ? mergeFields(before, ours, theirs, label)
       : mergeValue(before, ours, theirs, label);
     if (record) merged.push(record);
   }

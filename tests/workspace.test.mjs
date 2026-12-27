@@ -55,6 +55,20 @@ test('a remote answer cannot attach to a revised question or detached evidence',
   assert.throws(() => mergeGraphs(base, ours, theirs), /上游证据/);
 });
 
+test('a note edit and status change merge, but two different note edits still conflict', () => {
+  const base = fixture();
+  base.annotations = [{ id: 'a', note: 'old', status: 'lost' }];
+  const ours = structuredClone(base);
+  const theirs = structuredClone(base);
+  Object.assign(ours.annotations[0], { note: 'new', updatedAt: '2026-01-01T02:03:04Z' });
+  Object.assign(theirs.annotations[0], { status: 'inspired', updatedAt: '2026-01-01T02:03:05Z' });
+  const expected = { ...theirs.annotations[0], note: 'new' };
+  assert.deepEqual(mergeGraphs(base, ours, theirs).annotations, [expected]);
+  assert.deepEqual(mergeGraphs(base, theirs, ours).annotations, [expected]);
+  theirs.annotations[0].note = 'other';
+  assert.throws(() => mergeGraphs(base, theirs, ours), /note/);
+});
+
 test('reading positions for the same paper do not block edits in another tab', () => {
   const [base, ours, theirs] = [fixture(), fixture(), fixture()];
   base.activeDoc = { url: '/materials/a.pdf', currentPage: 1 };
