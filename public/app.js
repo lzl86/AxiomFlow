@@ -533,14 +533,16 @@ function renderNodes() {
   nodesContainer.innerHTML = '';
   nodeElements.clear();
   const counts = incomingCounts();
-  graph.nodes.forEach(node => {
-    const el = createNodeElement(node, counts.get(node.id) || 0);
-    nodeElements.set(node.id, el);
-    nodesContainer.appendChild(el);
-  });
+  for (const node of graph.nodes) mountNode(node, counts.get(node.id) || 0);
   for (const [id, entry] of tracerCards) {
     if (!entry.slot.isConnected) releaseTracer(id, entry);
   }
+}
+
+function mountNode(node, incomingCount) {
+  const el = createNodeElement(node, incomingCount);
+  nodeElements.set(node.id, el);
+  nodesContainer.appendChild(el);
 }
 
 function incomingCounts() {
@@ -791,8 +793,10 @@ function renderEdges() {
     <path id="temp-disconnecting-path" class="edge-path" style="stroke: #f43f5e; stroke-dasharray: 6 5; stroke-width: 3.2px; pointer-events: none; display: none; filter: drop-shadow(0 0 10px rgba(244, 63, 94, 0.85));"></path>
   `;
 
-  (graph.edges || []).forEach(edge => {
-    if (!nodeElements.has(edge.source) || !nodeElements.has(edge.target)) return;
+  // Assemble offscreen so SVG writes never force layout on the next port read.
+  const paths = document.createDocumentFragment();
+  for (const edge of graph.edges) {
+    if (!nodeElements.has(edge.source) || !nodeElements.has(edge.target)) continue;
 
     const start = getPortCenter(edge.source, true);
     const end = getPortCenter(edge.target, false);
@@ -838,9 +842,9 @@ function renderEdges() {
 
     edgePaths.set(edge.id, { hitPath, path });
     // Keep the transparent hit area above the visible stroke, including its center.
-    svgEdges.appendChild(path);
-    svgEdges.appendChild(hitPath);
-  });
+    paths.append(path, hitPath);
+  }
+  svgEdges.appendChild(paths);
 
   if (connectingSourceId) {
     updateTempConnectingEdge();
@@ -870,6 +874,7 @@ function renderEdges() {
 
 // 拖拽时只更新相邻连线，布局动画时复用 SVG 路径。
 function updateConnectedEdges(nodeId = null) {
+  const updates = [];
   for (const edge of graph.edges) {
     if (nodeId && edge.source !== nodeId && edge.target !== nodeId) continue;
     const paths = edgePaths.get(edge.id);
@@ -877,6 +882,9 @@ function updateConnectedEdges(nodeId = null) {
     const start = getPortCenter(edge.source, true);
     const end = getPortCenter(edge.target, false);
     const pathD = calculateBezierPath(start.x, start.y, end.x, end.y);
+    updates.push({ paths, pathD });
+  }
+  for (const { paths, pathD } of updates) {
     paths.hitPath.setAttribute('d', pathD);
     paths.path.setAttribute('d', pathD);
   }
@@ -990,7 +998,9 @@ function appendGraphNode(node, edge = null) {
   }
   graph.nodes = nodes;
   graph.edges = edges;
-  renderNodes();
+  // Preserve the scroll position and rendered math of every existing card.
+  document.getElementById('empty-workspace').hidden = true;
+  mountNode(node, edge?.target === node.id ? 1 : 0);
   placeNewNode(node);
   saveGraph();
   selectNode(node.id);

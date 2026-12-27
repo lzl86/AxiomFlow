@@ -189,6 +189,10 @@ class SessionBrowserTests(unittest.TestCase):
             expect(page.locator("#empty-workspace")).to_be_hidden()
             expect(page.locator("#node-edit-question")).to_be_focused()
             expect(page.locator("#save-state")).to_have_text("已保存")
+            if i == 0:
+                first = page.locator(".node").element_handle()
+            else:
+                self.assertTrue(first.evaluate("card => card.isConnected"))
             card = page.locator(".node").nth(i)
             expect(card).to_be_in_viewport(ratio=0.99)
             self.assertLessEqual(card.bounding_box()["x"] + card.bounding_box()["width"], 600)
