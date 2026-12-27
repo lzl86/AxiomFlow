@@ -559,7 +559,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 return self._json(analyze_api_exception(exc, api_base or "未设置", model or "未指定"), 502)
 
         elif parsed.path == "/api/probe/gdb-dump":
-            req_data = json.loads(post_data.decode("utf-8")) if post_data else {}
+            req_data = _json_object(post_data or b"{}")
             title = req_data.get("title", "").strip()
             location = req_data.get("location", "").strip()
             registers = req_data.get("registers") or {}
@@ -580,10 +580,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 # 计算初始坐标
                 x = 60
                 y = 80
-                target_node = None
-                if target_node_id:
-                    target_node = next((n for n in graph.get("nodes", []) if n.get("id") == target_node_id), None)
-                
+                target_node = node_by_id(graph, target_node_id) if target_node_id is not None else None
                 if target_node:
                     x = max(40, target_node.get("x", 460) - 420)
                     y = target_node.get("y", 100)
@@ -617,7 +614,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 graph.setdefault("nodes", []).append(probe_node)
 
                 # 自动构建拓扑连线
-                if target_node_id and target_node:
+                if target_node:
                     edge_id = f"e_{new_node_id}_{target_node_id}"
                     graph.setdefault("edges", []).append({
                         "id": edge_id,
@@ -628,7 +625,8 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
 
                 return probe_node
 
-            node, version = self.sessions.mutate(req_session_id, append_probe)
+            node, version = self.sessions.mutate(req_session_id, append_probe,
+                                                 require_unambiguous=target_node_id is not None)
             return self._json({"ok": True, "nodeId": node["id"], "node": node, **version})
 
         elif parsed.path == "/api/paper-neighborhood":

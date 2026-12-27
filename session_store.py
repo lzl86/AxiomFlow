@@ -143,15 +143,23 @@ class SessionStore:
                 _index_at(self.index)
                 return
             old = self.legacy_root
-            if old and (old / "sessions" / "index.json").exists():
-                src = old / "sessions"
-                idx = _index_at(src / "index.json")
+            src = old / "sessions" if old else None
+            idx = _index_at(src / "index.json") if src and (src / "index.json").exists() else None
+            # Never publish a new index that silently hides restored files. Only
+            # an interrupted seed whose files match the source can resume.
+            if not idx and src and src.is_dir():
+                self._check_import_files(src, set())
+            expected = {entry["id"] for entry in idx["sessions"]} if idx else {"session_default"}
+            self._check_import_files(self.directory, expected)
+            if idx:
                 for entry in idx["sessions"]:
                     sid = entry["id"]
                     source = _session_path(src, sid)
                     try:
                         graph = _read_graph(source)
                     except SessionError:
+                        if _session_path(self.directory, sid).exists():
+                            raise SessionError("索引缺失且无法核对已有课题，请先恢复 index.json。", 500)
                         # Keep its index entry so a missing or malformed legacy
                         # session can be restored without hiding healthy ones.
                         print(f"[!] {source.name} 无法导入，原件已保留。")
@@ -167,6 +175,14 @@ class SessionStore:
                     (n["title"] for n in graph["nodes"] if n.get("title")), "新研究课题")
                 idx = {"activeId": sid, "sessions": [self._metadata(sid, title, graph)]}
             atomic_write_json(self.index, idx)
+
+    @staticmethod
+    def _check_import_files(directory, expected):
+        for path in directory.iterdir():
+            if path.name.startswith("session_") and path.suffix == ".json" and path.stem not in expected:
+                raise SessionError(
+                    f"{directory} 缺少 index.json，但仍有课题文件。请先备份该目录，再恢复对应索引。", 500
+                )
 
     def _seed(self, sid, graph):
         dest = _session_path(self.directory, sid)
@@ -290,10 +306,12 @@ class SessionStore:
             graph["project"] = entry["title"]
             return self._write(path, graph, inputs_by_node(_read_graph(path)))
 
-    def mutate(self, sid, change, *, completed=None, revision=None):
+    def mutate(self, sid, change, *, completed=None, revision=None, require_unambiguous=False):
         """Apply a small edit, optionally requiring the exact snapshot the caller read."""
         with self._lock:
-            _, _, path = self._lookup(sid)
+            idx, _, path = self._lookup(sid)
+            if require_unambiguous and sid is None and len(idx["sessions"]) > 1:
+                raise SessionError("存在多个课题，请用 sessionId 指定目标课题。")
             if revision is not None and revision != file_version(path)["revision"]:
                 raise SessionError("课题已更新，请重新读取并核对待办。", 409)
             graph = _read_graph(path)

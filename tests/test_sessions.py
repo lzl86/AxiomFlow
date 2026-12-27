@@ -42,6 +42,53 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.read(None)[1]["project"], "研究")
         self.assertEqual(self.store.index.stat().st_mtime_ns, before)
 
+    def test_missing_index_does_not_hide_new_sessions_by_reimporting_examples(self):
+        legacy = SessionStore(self.root / "sessions")
+        legacy.initialize()
+        legacy.create("示例")
+        self.store.initialize()
+        self.store.create("个人课题")
+        self.store.index.unlink()
+        before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+        with self.assertRaisesRegex(SessionError, "index.json"):
+            self.store.initialize()
+        self.assertEqual({p.name: p.read_bytes() for p in self.store.directory.iterdir()}, before)
+
+    def test_missing_legacy_index_does_not_fall_back_to_an_unrelated_graph(self):
+        legacy = SessionStore(self.root / "sessions")
+        legacy.initialize()
+        legacy.index.unlink()
+        atomic_write_json(self.root / "graph.json", {"nodes": [], "edges": []})
+        with self.assertRaisesRegex(SessionError, "index.json"):
+            self.store.initialize()
+        self.assertFalse(self.store.index.exists())
+        self.assertTrue((legacy.directory / "session_default.json").exists())
+
+    def test_interrupted_import_can_resume_only_with_matching_files(self):
+        legacy = SessionStore(self.root / "sessions")
+        legacy.initialize()
+        sid = legacy.create("原课题")["activeId"]
+
+        def fail_second_file(path, data):
+            if path.name == "session_default.json":
+                raise OSError("interrupted")
+            atomic_write_json(path, data)
+
+        with patch("session_store.atomic_write_json", side_effect=fail_second_file):
+            with self.assertRaises(OSError):
+                self.store.initialize()
+        self.assertFalse(self.store.index.exists())
+        first = self.store.directory / (sid + ".json")
+        original = first.read_bytes()
+        atomic_write_json(first, {"nodes": [], "edges": []})
+        with self.assertRaises(SessionError):
+            self.store.initialize()
+        self.assertFalse(self.store.index.exists())
+        first.write_bytes(original)
+        self.store.initialize()
+        self.assertEqual(self.store.read(None)[0], sid)
+        self.assertEqual(len(self.store.list_sessions()["sessions"]), 2)
+
     def test_bad_index_does_not_reset_workspace(self):
         self.store.initialize()
         self.store.index.write_text("{", encoding="utf8")
@@ -324,6 +371,31 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(graph["nodes"][0]["response"], "result")
         self.assertEqual(graph["edges"][0]["target"], self.node)
         self.assertEqual(self.request("/api/graph")[0]["nodes"], [])
+
+    def test_targeted_probe_rejects_ambiguous_or_missing_target_without_writing(self):
+        route = "/api/probe/gdb-dump"
+        original = self.request(self.graph_url)
+        self.request("/api/sessions/new", {"title": "副本", "graph": original[0]})
+        copy = self.request("/api/graph")
+        self.request(route, {"targetNodeId": self.node}, status=400)
+        self.request(route, {"sessionId": self.sid, "targetNodeId": "deleted"}, status=404)
+        self.assertIn("--session", self.bridge("--mock-csapp-eval", "--target", self.node, success=False))
+        self.assertIn("404", self.bridge("--mock-csapp-eval", "--target", "deleted",
+                                        "--session", self.sid, success=False))
+        self.assertEqual(self.request(self.graph_url), original)
+        self.assertEqual(self.request("/api/graph"), copy)
+
+    def test_standalone_probe_and_single_session_target_remain_supported(self):
+        route = "/api/probe/gdb-dump"
+        self.request(route, {"notes": "standalone"})
+        graph, _ = self.request(self.graph_url)
+        self.assertEqual(graph["nodes"][-1]["notes"], "standalone")
+        self.assertFalse(graph["edges"])
+        self.request("/api/sessions/delete", {"sessionId": "session_default"})
+        self.request(route, {"targetNodeId": self.node})
+        self.bridge("--mock-csapp-eval", "--target", self.node)
+        graph, _ = self.request(self.graph_url)
+        self.assertEqual([edge["target"] for edge in graph["edges"]], [self.node, self.node])
 
     def test_bridge_pending_targets_original_snapshot_after_restoring_a_copy(self):
         self.request("/api/ask", {"nodeId": self.node, "sessionId": self.sid, "compiledContext": "context"})

@@ -41,15 +41,20 @@ def workspace_url(api_url):
     return f"{parts.scheme}://{parts.netloc}/api/"
 
 
+def resolve_session(api_url, session_id=None, *, writing=False):
+    if session_id is not None:
+        return session_id
+    with urllib.request.urlopen(workspace_url(api_url) + "sessions", timeout=10) as response:
+        index = json.load(response)
+    if writing and len(index["sessions"]) > 1:
+        raise ValueError("有多个课题，请用 --session 指定写入目标。")
+    return index["activeId"]
+
+
 def workspace_snapshot(api_url, session_id=None, *, writing=False):
     """Resolve the active ID first, then read that exact session and its ETag together."""
     url = workspace_url(api_url)
-    if session_id is None:
-        with urllib.request.urlopen(url + "sessions", timeout=10) as response:
-            index = json.load(response)
-        if writing and len(index["sessions"]) > 1:
-            raise ValueError("有多个课题，请用 --session 指定写入目标。")
-        session_id = index["activeId"]
+    session_id = resolve_session(api_url, session_id, writing=writing)
     query = urlencode({"sessionId": session_id})
     with urllib.request.urlopen(url + "graph?" + query, timeout=10) as response:
         revision = response.headers.get("ETag", "").strip('"')
@@ -123,6 +128,10 @@ def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
             else:
                 print(f"[-] 上报失败: {res.get('error')}")
                 return False
+    except urllib.error.HTTPError as exc:
+        hint = "请核对 --session 和 --target。" if exc.code in (400, 404) else "请检查本地服务日志。"
+        print(f"[-] 探针请求失败 ({exc.code})，{hint}", file=sys.stderr)
+        return False
     except urllib.error.URLError as ue:
         print(f"[-] 无法连接到本地服务 ({api_url}): {ue}")
         print("    请确保先在终端运行 python server.py 服务。")
@@ -257,7 +266,7 @@ def main():
     parser.add_argument("--answer", type=str, help="为指定节点写入答案 (配合 --node 使用)")
     parser.add_argument("--node", type=str, help="指定节点 ID")
     parser.add_argument("--mock-csapp-eval", action="store_true", help="推送 CS:APP eval() 经典子进程断点硬件探针")
-    parser.add_argument("--target", type=str, help="指定连线的目标课题节点 ID (配合 --mock-csapp-eval 或 probe 使用)")
+    parser.add_argument("--target", type=str, help="指定探针连线的目标节点 ID，多课题时需同时指定 --session")
     parser.add_argument("--url", type=str, default=DEFAULT_API_URL, help="AxiomFlow 探针 API 地址")
 
     parser.add_argument("--session", help="指定课题 ID，查询时默认使用服务端活动课题，多课题回填时必填")
@@ -268,7 +277,10 @@ def main():
 
     try:
         if args.mock_csapp_eval:
-            if not push_mock_csapp_eval(args.url, args.target, args.session):
+            sid = args.session
+            if args.target is not None:
+                sid = resolve_session(args.url, sid, writing=True)
+            if not push_mock_csapp_eval(args.url, args.target, sid):
                 parser.exit(1)
         elif args.answer is not None:
             if not args.node:
