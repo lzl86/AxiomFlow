@@ -246,6 +246,32 @@ class SessionBrowserTests(unittest.TestCase):
             title.press_sequentially(" + local")
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["title"], "Remote title + local")
 
+    def test_confirmed_delete_checks_the_displayed_version_and_titles_refresh(self):
+        page = self.page
+        messages = []
+
+        def accept(dialog):
+            messages.append(dialog.message)
+            if dialog.type == "confirm":
+                self.store.mutate(self.b, lambda g: g["nodes"][0].update(question="New edit"))
+            dialog.accept()
+
+        page.on("dialog", accept)
+        self.sidebar()
+        row = page.locator(f'.session-item[data-id="{self.b}"]')
+        row.hover()
+        with page.expect_response("**/api/sessions/delete") as res:
+            row.locator(".btn-del").click()
+        self.assertEqual(res.value.status, 409)
+        page.locator("body:not([inert])").wait_for()
+        self.assertIn("未删除", messages[-1])
+        self.assertEqual(self.store.read(self.b)[1]["nodes"][0]["question"], "New edit")
+        self.store.rename(self.a, "New title")
+        self.ready("New title")
+        with page.expect_download() as output:
+            page.locator("#btn-export-session").click()
+        self.assertEqual(json.loads(output.value.path().read_text(encoding="utf8"))["project"], "New title")
+
     def test_conflict_copy_and_download_mark_dependent_answers_stale(self):
         self.store.mutate(self.a, lambda graph: graph["nodes"][1].update(response="old", status="done"))
         self.page.reload()

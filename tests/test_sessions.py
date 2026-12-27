@@ -285,6 +285,24 @@ class ApiTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_stale_session_row_cannot_remove_a_new_version_or_reverse_a_rename(self):
+        row = self.request("/api/sessions")[0]["sessions"][0]
+        payload = {"sessionId": self.sid, "expected": row}
+        graph, tag = self.request(self.graph_url)
+        graph["nodes"][0]["question"] = "fresh"
+        self.request(self.graph_url, graph, etag=tag)
+        self.request("/api/sessions/delete", payload, status=409)
+        self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["question"], "fresh")
+        payload["expected"] = self.request("/api/sessions")[0]["sessions"][0]
+        rename = {"sessionId": self.sid, "expectedTitle": row["title"], "title": "new name"}
+        self.request("/api/sessions/rename", rename)
+        self.request("/api/sessions/rename", {**rename, "title": "old tab"}, status=409)
+        self.request("/api/sessions/delete", payload, status=409)
+        self.assertEqual(self.request(self.graph_url)[0]["project"], "new name")
+        payload["expected"] = self.request("/api/sessions")[0]["sessions"][0]
+        self.request("/api/sessions/delete", payload)
+        self.request(self.graph_url, status=404)
+
     def test_optimistic_saves_and_invalid_graph(self):
         graph, version = self.request(self.graph_url)
         self.assertTrue(version)

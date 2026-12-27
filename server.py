@@ -323,9 +323,9 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             elif parsed.path == "/api/sessions/switch":
                 result = self.sessions.switch(sid)
             elif parsed.path == "/api/sessions/rename":
-                result = self.sessions.rename(sid, data.get("title"))
+                result = self.sessions.rename(sid, data.get("title"), expected_title=data.get("expectedTitle"))
             elif parsed.path == "/api/sessions/delete":
-                result = self.sessions.delete(sid)
+                result = self.sessions.delete(sid, expected=data.get("expected"))
             else:
                 raise SessionError("未知操作。", 404)
             return self._json({"ok": True, **result})

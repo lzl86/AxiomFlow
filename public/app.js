@@ -411,6 +411,7 @@ function startVersionPolling() {
     try {
       const data = await requestJson(`/api/version?sessionId=${encodeURIComponent(session.id)}`);
       if (canRefresh() && session.tag !== `"${data.revision}"`) await session.refresh(canRefresh);
+      else if (canRefresh() && data.title !== graph.project) await loadSessionsListOnly();
     } catch (error) {
       if (session === workspace && error.status === 404) {
         if (sessionsList.some(row => row.id === session.id)) {
@@ -4146,6 +4147,8 @@ async function loadSessionsListOnly() {
     const data = await requestJson('/api/sessions');
     if (workspace !== session) return;
     sessionsList = data.sessions;
+    const current = sessionsList.find(row => row.id === currentSessionId);
+    if (current) graph.project = current.title;
     updateCurrentSessionBadge();
     renderSessionsList();
   } catch (error) {
@@ -4210,7 +4213,7 @@ function renderSessionsList() {
     if (btnDel) {
       btnDel.addEventListener('click', (e) => {
         e.stopPropagation();
-        handleDeleteSession(s.id, s.title);
+        handleDeleteSession(s);
       });
     }
 
@@ -4328,13 +4331,13 @@ async function handleCreateNewSession() {
 
 async function handleRenameSession(sessionId, oldTitle) {
   const title = prompt("重命名研究课题", oldTitle)?.trim();
-  if (title && title !== oldTitle) return sessionAction('rename', { sessionId, title });
+  if (title && title !== oldTitle) return sessionAction('rename', { sessionId, title, expectedTitle: oldTitle });
 }
 
-async function handleDeleteSession(sessionId, title) {
+async function handleDeleteSession({ id, title, revision }) {
   if (sessionsList.length <= 1) return alert("至少保留一个研究课题。");
   if (confirm(`确定要彻底删除研究课题【${title}】吗？该操作不可撤销。`)) {
-    return sessionAction('delete', { sessionId });
+    return sessionAction('delete', { sessionId: id, expected: { title, revision } });
   }
 }
 

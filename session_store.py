@@ -219,8 +219,10 @@ class SessionStore:
             for entry in idx["sessions"]:
                 sid = entry["id"]
                 path = _session_path(self.directory, sid)
+                entry["revision"] = None
                 try:
                     version = file_version(path)
+                    entry["revision"] = version["revision"]
                     if self._counts.get(sid, (None,))[0] != version["revision"]:
                         self._counts[sid] = version["revision"], len(_read_graph(path)["nodes"])
                     entry["nodeCount"] = self._counts[sid][1]
@@ -257,19 +259,29 @@ class SessionStore:
             atomic_write_json(self.index, idx)
             return {"activeId": sid, "session": entry}
 
-    def rename(self, sid, title):
+    def rename(self, sid, title, *, expected_title=None):
         with self._lock:
             idx, entry, _ = self._lookup(sid)
+            if expected_title is not None and expected_title != entry["title"]:
+                raise SessionError("课题名称已经变化，请确认新名称后再重命名。", 409)
             entry["title"] = _title(title)
             entry["updatedAt"] = time.time_ns() // 1_000_000
             atomic_write_json(self.index, idx)
             return {"session": entry}
 
-    def delete(self, sid):
+    def delete(self, sid, *, expected=None):
         with self._lock:
             idx, entry, path = self._lookup(sid)
             if len(idx["sessions"]) <= 1:
                 raise SessionError("至少需要保留一个研究课题。")
+            if expected is not None:
+                # Compare the row the user confirmed under the same lock as the
+                # index update. A restore can replace a previously missing file.
+                if not isinstance(expected, dict) or "revision" not in expected:
+                    raise SessionError("请刷新课题列表再确认删除。")
+                revision = file_version(path)["revision"] if path.exists() else None
+                if expected.get("title") != entry["title"] or expected["revision"] != revision:
+                    raise SessionError("课题内容或名称已变化，未删除。请核对最新版本后再操作。", 409)
             idx["sessions"].remove(entry)
             # A different tab's active session may have become unreadable.
             # Keep it if healthy, otherwise find a readable successor before unlinking.
@@ -292,7 +304,8 @@ class SessionStore:
 
     def version(self, sid):
         with self._lock:
-            return file_version(self._lookup(sid)[2])
+            _, entry, path = self._lookup(sid)
+            return {**file_version(path), "title": entry["title"]}
 
     def read(self, sid):
         with self._lock:
