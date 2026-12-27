@@ -189,6 +189,17 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 or (self.path.startswith("/api/") and
                     self.headers.get("Sec-Fetch-Site", "none") not in {"same-origin", "none"})):
             self.send_error(403, "Only local, same-origin requests are accepted")
+            # Closing with a small POST still in flight can reset the socket
+            # on Windows before the client reads the 403. Discard at most one
+            # buffered read after rejecting it, without parsing the payload.
+            if self.command == "POST":
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if 0 < size <= 65536:
+                        self.connection.settimeout(0.2)
+                        self.rfile.read1(size)
+                except (ValueError, OSError):
+                    pass
             return False
         return True
 
