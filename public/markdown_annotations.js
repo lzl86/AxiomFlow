@@ -4,48 +4,54 @@ function documentText(container) {
   const parts = [];
   let source = '', raw = 0;
   const special = '[data-equation], .raw-code-stash, .code-block-header, button, textarea, svg, math';
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-    acceptNode(node) {
-      if (node.parentElement?.matches(special)) return NodeFilter.FILTER_REJECT;
-      return node.nodeType === Node.TEXT_NODE || node.matches(special) || node.matches('br, tr, th, td')
-        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+  function visit(parent) {
+    const structure = parent.matches('table, thead, tbody, tfoot, tr');
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+      let text;
+      if (node.nodeType === Node.TEXT_NODE) {
+        // Ignore the whitespace Marked inserts between table rows and cells.
+        text = structure ? '' : node.data;
+      } else if (node.nodeType !== Node.ELEMENT_NODE) {
+        continue;
+      } else if (node.matches(special)) {
+        text = node.dataset?.equation || '';
+      } else {
+        // Separators belong to the quote, but have no text offsets of their own.
+        const tag = node.nodeName;
+        if (tag === 'BR' || (tag === 'TR' && !source.endsWith('\n'))) source += '\n';
+        if ((tag === 'TD' || tag === 'TH') && node.previousElementSibling) source += '\t';
+        visit(node);
+        continue;
+      }
+      if (text) {
+        parts.push({ node, raw, offset: source.length, end: source.length + text.length });
+        source += text;
+      }
+      raw += node.textContent.length;
     }
-  });
-  while (walker.nextNode()) {
-    const node = walker.currentNode;
-    // Separators belong to the quote, but have no text offsets of their own.
-    // Ignore the whitespace Marked inserts between table rows and cells.
-    if (node.nodeName === 'BR' || node.nodeName === 'TR') {
-      if (node.nodeName === 'BR' || !source.endsWith('\n')) source += '\n';
-      continue;
-    }
-    if (node.nodeName === 'TD' || node.nodeName === 'TH') {
-      if (node.previousElementSibling) source += '\t';
-      continue;
-    }
-    if (node.nodeType === Node.TEXT_NODE && node.parentElement.matches('table, thead, tbody, tfoot, tr')) {
-      raw += node.length;
-      continue;
-    }
-    const equation = node.dataset?.equation;
-    const rawText = node.textContent;
-    const text = equation || (node.nodeType === Node.TEXT_NODE ? rawText : '');
-    if (text) {
-      parts.push({ node, raw, offset: source.length, end: source.length + text.length });
-      source += text;
-    }
-    raw += rawText.length;
   }
+  visit(container);
   return { parts, source };
 }
 
 export function markdownQuote(container, range) {
   if (!container.contains(range.commonAncestorContainer) || range.collapsed) return null;
   const { parts, source } = documentText(container);
+  // Text runs and whole formulas are disjoint and in document order. Locate
+  // the first possible overlap without comparing the range to every node.
+  let lo = 0, hi = parts.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const node = parts[mid].node;
+    const length = node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length;
+    if (range.comparePoint(node, length) < 0) lo = mid + 1;
+    else hi = mid;
+  }
   let start, end;
-  for (const part of parts) {
+  for (let i = lo; i < parts.length; i++) {
+    const part = parts[i];
     const { node, offset } = part;
-    if (!range.intersectsNode(node)) continue;
+    if (!range.intersectsNode(node)) break;
     // A visual subexpression has no guaranteed one-to-one mapping to TeX.
     // Include the whole formula instead of mixing MathML and visible glyphs.
     const plain = node.nodeType === Node.TEXT_NODE;

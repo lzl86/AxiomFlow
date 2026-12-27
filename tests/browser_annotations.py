@@ -200,6 +200,30 @@ class AnnotationBrowserTests(unittest.TestCase):
             expect(el.locator("mark").first).to_have_attribute("data-ann-id", note["id"])
         expect(doc.locator("td mark")).to_have_count(10)
 
+    def test_partial_markdown_selection_across_inline_elements_and_repeated_equations(self):
+        path = server.MATERIALS_DIR / "partial.md"
+        path.write_text("**Dry mass** $m$ and *volume*\n\n" * 2, encoding="utf8")
+        self.open(path.name)
+        p = self.page
+        doc = p.locator("#paper-content")
+        expect(doc.locator(".katex")).to_have_count(2)
+        result = doc.evaluate("""async root => {
+            const { markdownQuote } = await import('/markdown_annotations.js');
+            const second = root.querySelectorAll('p')[1];
+            const range = document.createRange();
+            range.setStart(second.querySelector('strong').firstChild, 4);
+            range.setEnd(second.querySelector('em').firstChild, 3);
+            const full = markdownQuote(root, range);
+            range.setStart(second.querySelector('.katex-html .mathnormal').firstChild, 0);
+            const partial = markdownQuote(root, range);
+            const prefix = document.createRange();
+            prefix.selectNodeContents(root);
+            prefix.setEnd(second.querySelector('strong').firstChild, 4);
+            return {full, partial, offset: prefix.toString().length};
+        }""")
+        self.assertEqual(result["full"], {"text": "mass $m$ and vol", "textStart": result["offset"]})
+        self.assertEqual(result["partial"], {"text": "$m$ and vol", "textStart": result["offset"] + 5})
+
     def test_markdown_repeat_text_restore_edit_and_delete(self):
         self.open("paper.md")
         p = self.page
