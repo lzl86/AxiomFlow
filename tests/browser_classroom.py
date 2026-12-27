@@ -1,6 +1,11 @@
 """Classroom workflows with disposable sessions and a simulated clipboard."""
 from contextlib import ExitStack
 import unittest
+import subprocess
+import sys
+from pathlib import Path
+
+import server
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -84,6 +89,28 @@ class ClassroomTests(unittest.TestCase):
         page.keyboard.press("Escape")
         expect(page.locator("#card-modal")).to_be_hidden()
         expect(page.locator("body > #selection-toolbar")).to_have_count(1)
+
+    def test_generated_module_can_be_selected_and_reopened(self):
+        title = "Newton's law <example>"
+        subtitle = "课堂记录 */ \nSecond line"
+        tool = Path(server.__file__).parent / "tools" / "create_tracer.py"
+        subprocess.run([sys.executable, str(tool), "--name", "spring-demo.js",
+                        "--out-dir", str(server.PUBLIC_DIR / "tracers"), "--title", title,
+                        "--subtitle", subtitle], check=True, capture_output=True)
+        page = self.page
+        page.goto(self.url)
+        page.locator("#btn-add-tracer").click()
+        selector = page.locator("#node-edit-tracer")
+        with page.expect_response(saved):
+            selector.select_option("spring_demo")
+        expect(page.locator(".tr-title")).to_have_text(title)
+        expect(page.locator(".tr-subtitle")).to_have_text(subtitle)
+        page.reload()
+        expect(page.locator(".tr-title")).to_have_text(title)
+        page.locator(".node-title").click()
+        expect(selector).to_have_value("spring_demo")
+        page.locator(".btn-next").click()
+        expect(page.locator(".tr-step-indicator")).to_have_text("2/3")
 
     def test_source_shortcut_paste_and_copy_preserve_code_and_provenance(self):
         page = self.page

@@ -417,6 +417,28 @@ const tracerDefaults = {
   }
 };
 
+function tracerTemplate(name) {
+  const key = name || 'socket_lifecycle';
+  return Object.hasOwn(tracerDefaults, key) ? tracerDefaults[key] : { title: key, question: '' };
+}
+
+async function addLocalTracers(select, current) {
+  const names = new Set(Array.from(select.options, option => option.value));
+  if (current && !names.has(current)) {
+    select.add(new Option(current, current, true, true));
+    names.add(current);
+  }
+  try {
+    const catalog = await requestJson('/api/tracers');
+    if (!select.isConnected) return;
+    for (const name of catalog.names) {
+      if (!names.has(name)) select.add(new Option(name, name));
+    }
+  } catch {
+    // Existing and built-in selections remain usable if discovery fails.
+  }
+}
+
 // Reuse one running instance when the graph redraws or the card is enlarged.
 const tracerCards = new Map();
 let fullscreenTracer = null;
@@ -439,7 +461,9 @@ function attachTracer(node, slot) {
     const host = document.createElement('div');
     entry = { session: workspace, signature, host };
     tracerCards.set(node.id, entry);
-    import(`/tracers/${name}.js`).then(mod => {
+    if (!/^[\p{L}\p{N}_-]+$/u.test(name)) {
+      host.textContent = '无法识别此沙盒模块名，请在检查器中重新选择。';
+    } else import(`/tracers/${name}.js`).then(mod => {
       if (tracerCards.get(node.id) !== entry) return;
       const unmount = mod.mountTracer(host, node.params || {});
       if (typeof unmount === 'function') entry.unmount = unmount;
@@ -1268,12 +1292,13 @@ function updateContextInspector(preserveEditor = false) {
   // 微观沙盒模块名称与类型切换联动
   const tracerInput = document.getElementById('node-edit-tracer');
   if (tracerInput) {
+    addLocalTracers(tracerInput, node.tracer);
     tracerInput.onchange = (e) => {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
-        const previous = tracerDefaults[liveNode.tracer || 'socket_lifecycle'];
+        const previous = tracerTemplate(liveNode.tracer);
         liveNode.tracer = e.target.value;
-        const defaults = tracerDefaults[liveNode.tracer];
+        const defaults = tracerTemplate(liveNode.tracer);
         for (const field of ['title', 'question']) {
           if (liveNode[field] === previous?.[field]) liveNode[field] = defaults[field];
         }

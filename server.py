@@ -268,6 +268,11 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/models":
             return self._provider_models()
 
+        elif parsed.path == "/api/tracers":
+            names = sorted(p.stem for p in (PUBLIC_DIR / "tracers").glob("*.js")
+                           if not p.is_symlink() and p.is_file() and re.fullmatch(r"[\w-]+", p.stem))
+            return self._json({"names": names})
+
         elif parsed.path == "/api/materials":
             materials_list = []
             for path in MATERIALS_DIR.iterdir():
