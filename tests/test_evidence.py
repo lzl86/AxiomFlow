@@ -143,10 +143,10 @@ class RegenerationTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(httpd.shutdown)
 
-    def post(self, path, payload, expected=200):
+    def post(self, path, payload, expected=200, **headers):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("POST", path, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+            conn.request("POST", path, json.dumps(payload).encode(), {"Content-Type": "application/json", **headers})
             response = conn.getresponse()
             result = json.loads(response.read())
             self.assertEqual(response.status, expected, result)
@@ -182,6 +182,21 @@ class RegenerationTests(unittest.TestCase):
                 "prompt": "Explain", "source_anchor": anchor,
             }, expected=400)
             self.assertFalse(result["ok"])
+            model.assert_not_called()
+
+    def test_stale_tab_cannot_send_evidence_to_a_new_provider(self):
+        headers = {"X-Config-Revision": server.get_config()["revision"]}
+        self.post("/api/config", {"api_base": "http://127.0.0.1:9000/v1"})
+        (self.materials / "private.pdf").write_bytes(make_pdf())
+        requests = [
+            ("generate", {"nodeId": self.node_id, "sessionId": self.sid, "prompt": "research"}),
+            ("ocr-formula", {"imageUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"}),
+            ("paper-outline", {"doc_name": "private.pdf", "ai_fallback": True}),
+        ]
+        with patch.object(server, "open_model") as model:
+            for route, data in requests:
+                result = self.post("/api/" + route, data, 409, **headers)
+                self.assertIn("模型配置已变化", result["error"])
             model.assert_not_called()
 
     def test_ocr_needs_a_screenshot_and_a_nonempty_reply(self):

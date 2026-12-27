@@ -16,7 +16,7 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
 from config_store import (
-    ConfigError, DEFAULT_CONFIG, open_model, provider_credentials, public_config,
+    ConfigError, DEFAULT_CONFIG, check_revision, open_model, provider_credentials, public_config,
     read_config, sanitize_api_base, save_config,
 )
 
@@ -225,6 +225,12 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             self.log_error("Storage I/O failed: %s", exc)
             self._json({"ok": False, "error": "本地读写失败，请检查权限和可用空间。"}, 500)
 
+    def _model_config(self):
+        # A stale tab must not forward research to a newly configured provider.
+        conf = get_config()
+        check_revision(conf.get("revision"), self.headers.get("X-Config-Revision"))
+        return conf
+
     def _provider_models(self, request=None):
         conf = get_config()
         if request is None:
@@ -319,7 +325,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             return self._json({"ok": True, **result}, revision=result["revision"])
 
         elif parsed.path == "/api/config":
-            config = save_config(CONFIG_FILE, _json_object(post_data))
+            config = save_config(CONFIG_FILE, _json_object(post_data), self.headers.get("X-Config-Revision"))
             return self._json({"ok": True, "config": config})
 
         elif parsed.path == "/api/test-connection":
@@ -373,7 +379,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     raise SessionError("提示词必须为文本。")
                 neighborhood_context = req_data.get("neighborhood_context")
                 source_anchor = req_data.get("source_anchor")
-                conf = get_config()
+                conf = self._model_config()
                 model = req_data.get("model") or conf.get("model", DEFAULT_CONFIG["model"])
                 api_base = sanitize_api_base(conf["api_base"])
                 api_key = conf.get("api_key", "").strip()
@@ -496,7 +502,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     raise SessionError("请提供 PNG、JPEG 或 WebP 格式的截图。")
                 citation = req_data.get("citation", "文献截框")
 
-                conf = get_config()
+                conf = self._model_config()
                 api_base = sanitize_api_base(conf["api_base"])
                 api_key = conf.get("api_key", "").strip()
                 # 智能解析视觉模型 (支持双引擎分发)
@@ -675,7 +681,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                             for p in range(1, min(6, total_pages + 1)):
                                 toc_text += f"\n--- 第 {p} 页 ---\n" + (reader.pages[p - 1].extract_text() or "")[:1500]
                         
-                        conf = get_config()
+                        conf = self._model_config()
                         api_base = conf["api_base"]
                         api_key = conf.get("api_key", "")
                         model = conf["model"]

@@ -25,6 +25,11 @@ let currentConfig = {
   temperature: 0.3
 };
 
+// An unavailable configuration must not silently use an unseen server endpoint.
+function modelHeaders() {
+  return { 'Content-Type': 'application/json', 'X-Config-Revision': currentConfig.revision || 'unknown' };
+}
+
 function formatModelStatusText(conf) {
   const model = conf.model || 'local-model';
   const shortModel = model.includes('/') ? model.split('/').pop() : model;
@@ -1373,7 +1378,7 @@ async function generateAnswerForNode(node) {
     }
     const res = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: modelHeaders(),
       body: JSON.stringify({
         nodeId: node.id,
         prompt: promptText,
@@ -2307,7 +2312,7 @@ async function requestAiOutline(aiFallback = false) {
     const res = await fetch('/api/paper-outline', {
       signal: current.controller.signal,
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: modelHeaders(),
       body: JSON.stringify({ doc_name: docName, ai_fallback: aiFallback })
     });
     const data = await res.json();
@@ -3884,7 +3889,7 @@ async function transcribeFormula(node) {
   try {
     const res = await fetch('/api/ocr-formula', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: modelHeaders(),
       body: JSON.stringify({ imageUrl, citation })
     });
     data = await res.json();
@@ -5192,7 +5197,7 @@ function setupEventListeners() {
     try {
       const res = await fetch('/api/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: modelHeaders(),
         body: JSON.stringify(payload)
       });
       const d = await res.json();

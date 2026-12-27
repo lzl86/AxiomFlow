@@ -52,6 +52,25 @@ class BrowserConfigTests(unittest.TestCase):
         self.assertIn("script-src 'self'", response.headers["content-security-policy"])
         self.page.locator("body:not([inert])").wait_for()
 
+    def test_stale_settings_show_a_conflict_and_preserve_the_new_provider(self):
+        self.open_page()
+        page = self.page
+        page.locator("#btn-open-settings").click()
+        expect(page.locator("#settings-modal")).to_be_visible()
+        switched = "http://127.0.0.1:2/v1"
+        page.request.post(self.base + "/api/config", data={"api_base": switched})
+        warnings = []
+        page.once("dialog", lambda dialog: (warnings.append(dialog.message), dialog.accept()))
+        with page.expect_response("**/api/config") as response:
+            page.locator("#btn-save-settings").click()
+        self.assertEqual(response.value.status, 409)
+        expect(page.locator("#btn-save-settings")).to_be_enabled()
+        self.assertIn("模型配置已变化", warnings[0])
+        self.assertEqual(server.get_config()["api_base"], switched)
+        page.keyboard.press("Escape")
+        page.locator("#btn-open-settings").click()
+        expect(page.locator("#cfg-api-base")).to_have_value(switched)
+
     def test_credentials_are_never_repopulated_and_can_be_cleared(self):
         page = self.page
         page.request.post(self.base + "/api/config", data={"api_key": "local-test-only", "temperature": 1.3})

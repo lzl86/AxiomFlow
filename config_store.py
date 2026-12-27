@@ -6,7 +6,7 @@ import threading
 import urllib.request
 from urllib.parse import urlsplit
 
-from session_store import atomic_write_json
+from session_store import SessionError, atomic_write_json, file_version
 
 
 DEFAULT_CONFIG = {
@@ -68,6 +68,11 @@ def _validate_settings(conf):
         raise ConfigError("采样温度应介于 0 和 2 之间")
 
 
+def check_revision(revision, expected):
+    if expected is not None and revision != expected:
+        raise SessionError("模型配置已变化。请重新打开模型配置，确认接口和模型后重试。", 409)
+
+
 def read_config(path):
     with _lock:
         if not path.exists():
@@ -75,6 +80,7 @@ def read_config(path):
             atomic_write_json(path, DEFAULT_CONFIG)
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            revision = file_version(path)["revision"]
         except (ValueError, UnicodeError):
             raise ConfigError("请检查 config.json 的 JSON 格式，原文件已保留") from None
     if not isinstance(raw, dict) or not isinstance(raw.get("provider_keys", {}), dict):
@@ -92,12 +98,14 @@ def read_config(path):
         keys[conf["api_base"]] = _validate_key(raw["api_key"])
     conf["provider_keys"] = {base: key for base, key in keys.items() if key}
     conf["api_key"] = keys.get(conf["api_base"], "")
+    conf["revision"] = revision
     return conf
 
 
 def public_config(conf):
     return {
         **{name: conf[name] for name in PUBLIC_FIELDS},
+        "revision": conf["revision"],
         "has_api_key": bool(conf["api_key"]),
         "configured_bases": sorted(conf["provider_keys"]),
     }
@@ -112,11 +120,12 @@ def provider_credentials(conf, request):
     return base, _validate_key(key)
 
 
-def save_config(path, updates):
+def save_config(path, updates, expected=None):
     if not isinstance(updates, dict) or updates.keys() - {*PUBLIC_FIELDS, "api_key"}:
         raise ConfigError("配置中包含不支持的字段")
     with _lock:
         conf = read_config(path)
+        check_revision(conf.pop("revision"), expected)
         base, key = provider_credentials(conf, {"api_base": conf["api_base"], **updates})
         conf.update(updates)
         conf["api_base"] = base
@@ -127,7 +136,7 @@ def save_config(path, updates):
         else:
             conf["provider_keys"].pop(base, None)
         atomic_write_json(path, conf)
-        return public_config({**conf, "api_key": key})
+        return public_config({**conf, "api_key": key, "revision": file_version(path)["revision"]})
 
 
 class _NoModelRedirects(urllib.request.HTTPRedirectHandler):

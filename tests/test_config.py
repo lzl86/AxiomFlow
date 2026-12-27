@@ -132,6 +132,15 @@ class ConfigApiTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_stale_tab_cannot_overwrite_newer_settings(self):
+        before = self.request()
+        headers = {"X-Config-Revision": before["revision"]}
+        saved = self.request({"model": "updated"}, **headers)["config"]
+        self.assertNotEqual(before["revision"], saved["revision"])
+        self.request({"api_base": self.base + "/elsewhere"}, status=409, **headers)
+        self.assertEqual(self.request(), saved)
+        self.assertNotIn("revision", json.loads(self.path.read_text(encoding="utf-8")))
+
     def test_legacy_key_migration_switch_restore_and_remove(self):
         self.assertTrue(self.request()["has_api_key"])
         self.assertTrue(self.request({"model": "other"})["config"]["has_api_key"])
