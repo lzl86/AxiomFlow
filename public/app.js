@@ -1974,6 +1974,7 @@ async function switchActiveDocument(docInfo) {
     graph.readingPositions[previous.url] = { ...previous, doc_sha256: reader.hash };
   }
   const position = graph.readingPositions?.[docInfo.url];
+  if (position) delete graph.readingPositions[docInfo.url];
   graph.activeDoc = {
     ...position, drawerWidth: drawer.style.width, url: docInfo.url,
     type: docInfo.type || (docInfo.url.toLowerCase().endsWith('.pdf') ? 'pdf' : 'markdown'),
@@ -2094,7 +2095,8 @@ function startReading(mode, title) {
   reader?.loading?.destroy().catch(() => {});
   reader = { session: workspace, controller: new AbortController() };
   document.getElementById('reader-source-warning').hidden = true;
-  document.getElementById("btn-ai-outline").disabled = false;
+  document.getElementById('btn-ai-outline').disabled = true;
+  document.getElementById('btn-neighborhood-probe').disabled = true;
   currentPdfDoc = null;
   currentPdfOutline = [];
   currentPdfPageNum = 1;
@@ -2180,6 +2182,8 @@ async function loadPdfDocument(source, docTitle, savedState = null) {
     current.loading = window.pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
     const doc = await current.loading.promise;
     if (current !== reader) return;
+    document.getElementById('btn-ai-outline').disabled = false;
+    document.getElementById('btn-neighborhood-probe').disabled = false;
     currentPdfDoc = doc;
     currentPdfPageNum = Math.min(doc.numPages, Math.max(1, savedState?.currentPage || 1));
     zoomRatio = Math.min(3, Math.max(0.5, savedState?.zoomRatio || 1));
@@ -2198,6 +2202,9 @@ async function loadPdfDocument(source, docTitle, savedState = null) {
   } catch (error) {
     if (current !== reader) return;
     isRestoringBreakpoint = false;
+    current.hash = null;
+    document.getElementById('btn-ai-outline').disabled = true;
+    document.getElementById('btn-neighborhood-probe').disabled = true;
     currentPdfDoc = null;
     pdfPages?.dispose();
     pdfPages = null;
@@ -2462,7 +2469,7 @@ function buildNestedOutline(flatItems) {
 // 服务端原生/AI大纲骨架请求
 async function requestAiOutline(aiFallback = false) {
   const current = reader;
-  if (!current) return;
+  if (!current?.hash) return;
   const treeContainer = document.getElementById('pdf-outline-tree');
   if (!treeContainer) return;
   const docSelector = document.getElementById('doc-selector');

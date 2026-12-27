@@ -68,6 +68,24 @@ class ReaderBrowserTests(unittest.TestCase):
     def select(self, name):
         self.page.select_option("#doc-selector", label=name)
 
+    def test_remote_refresh_keeps_this_reader_open(self):
+        page = self.page
+        self.select("fast.md")
+        expect(page.locator("#save-state")).to_have_text("已保存")
+        page.locator("#doc-selector").blur()
+
+        def switch_elsewhere(graph):
+            graph["activeDoc"] = dict(name="first.pdf", title="First", type="pdf",
+                                      url="/materials/first.pdf", currentPage=6)
+            graph["nodes"].append(dict(id="external", kind="question", x=30, y=65))
+
+        self.store.mutate("session_default", switch_elsewhere)
+        expect(page.locator('.node[data-id="external"]')).to_have_count(1)
+        expect(page.locator("#paper-content")).to_have_text("Fast Markdown")
+        expect(page.locator("#doc-selector option:checked")).to_have_text("fast.md")
+        self.select("first.pdf")
+        expect(page.locator("#pdf-slot-6 canvas")).to_be_in_viewport()
+
     def test_switching_documents_preserves_each_position(self):
         page = self.page
         for name, target in [("first.pdf", 6), ("second.pdf", 4)]:

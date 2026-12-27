@@ -66,6 +66,35 @@ test('reading positions for the same paper do not block edits in another tab', (
   assert.equal(merged.nodes[0].x, 66);
 });
 
+test('different open papers retain both bookmarks when edits coincide', () => {
+  const [base, ours, theirs] = [fixture(), fixture(), fixture()];
+  base.activeDoc = { url: '/materials/a.pdf', currentPage: 1 };
+  ours.activeDoc = { url: '/materials/b.pdf', currentPage: 2 };
+  theirs.activeDoc = { url: '/materials/c.pdf', currentPage: 3 };
+  ours.readingPositions = { [base.activeDoc.url]: base.activeDoc };
+  theirs.nodes[0].x = 67;
+  const merged = mergeGraphs(base, ours, theirs);
+  assert.deepEqual(merged.activeDoc, ours.activeDoc);
+  assert.deepEqual(merged.readingPositions[theirs.activeDoc.url], theirs.activeDoc);
+  assert.deepEqual(merged.readingPositions[base.activeDoc.url], base.activeDoc);
+  assert.equal(merged.nodes[0].x, 67);
+});
+
+test('a second poll keeps later progress from the other open document', async t => {
+  const url = '/materials/other.pdf';
+  const tab = new GraphSession('A', { graph: {
+    ...fixture(), activeDoc: { url: '/materials/my.pdf', currentPage: 1 }
+  }, tag: '"one"' }, () => {});
+  for (const page of [4, 8]) {
+    const graph = { ...fixture(), activeDoc: { url, currentPage: page } };
+    t.mock.method(globalThis, 'fetch', async () => reply(graph, '"' + page + '"'));
+    await tab.refresh();
+    assert.equal(tab.graph.readingPositions[url].currentPage, page);
+    assert.equal(tab.graph.activeDoc.currentPage, 1);
+    assert.equal(tab.dirty, false);
+  }
+});
+
 function reply(body, tag, status = 200) {
   return new Response(JSON.stringify(body), { headers: { ETag: tag }, status });
 }

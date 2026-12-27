@@ -52,6 +52,27 @@ function mergeRecords(base, local, remote, label) {
   return merged;
 }
 
+// The last saved document is a default for new tabs. A live reader keeps its
+// own selection even when a different tab switches documents in this session.
+function readingState(base, local, remote) {
+  const activeDoc = local.activeDoc?.url ? local.activeDoc : remote.activeDoc;
+  function bookmarks(graph) {
+    const positions = { ...graph.readingPositions };
+    if (graph.activeDoc?.url) positions[graph.activeDoc.url] = graph.activeDoc;
+    return positions;
+  }
+  const previous = bookmarks(base);
+  const positions = bookmarks(remote);
+  for (const [url, state] of Object.entries(local.readingPositions || {})) {
+    if (!positions[url] || !same(previous[url], state)) positions[url] = state;
+  }
+  if (activeDoc?.url) delete positions[activeDoc.url];
+  const result = {};
+  if (activeDoc !== undefined) result.activeDoc = activeDoc;
+  if (remote.readingPositions || Object.keys(positions).length) result.readingPositions = positions;
+  return result;
+}
+
 // Reconcile independent changes only. Delete-vs-edit and conflicting edits must
 // leave the local working copy intact until the user can recover it.
 export function mergeGraphs(base, local, remote) {
@@ -61,18 +82,7 @@ export function mergeGraphs(base, local, remote) {
   };
   const result = mergeFields(...[base, local, remote].map(metadata));
   if (remote.project !== undefined) result.project = remote.project;
-  // Independent readers can scroll the same paper without blocking research edits.
-  const doc = local.activeDoc?.url && local.activeDoc.url === remote.activeDoc?.url
-    ? local.activeDoc : mergeValue(base.activeDoc, local.activeDoc, remote.activeDoc, '当前文献');
-  if (doc !== undefined) result.activeDoc = doc;
-  if (local.readingPositions || remote.readingPositions) {
-    // Keep each window's bookmark only for papers it actually moved in.
-    const positions = { ...remote.readingPositions };
-    for (const [url, state] of Object.entries(local.readingPositions || {})) {
-      if (!same(base.readingPositions?.[url], state)) positions[url] = state;
-    }
-    result.readingPositions = positions;
-  }
+  Object.assign(result, readingState(base, local, remote));
   for (const key of ['nodes', 'edges', 'annotations']) {
     result[key] = mergeRecords(base[key] || [], local[key] || [], remote[key] || [], key);
   }
@@ -166,7 +176,9 @@ export class GraphSession {
     const original = this.tag;
     const latest = await snapshot(this.id);
     if (original !== this.tag || latest.tag === original || !canUpdate()) return false;
-    const merged = this.dirty ? mergeGraphs(this.base, this.graph, latest.graph) : latest.graph;
+    const merged = this.dirty
+      ? mergeGraphs(this.base, this.graph, latest.graph)
+      : { ...latest.graph, ...readingState(this.base, this.graph, latest.graph) };
     this.base = structuredClone(latest.graph);
     this.tag = latest.tag;
     this.graph = merged;
