@@ -7,12 +7,26 @@ function documentText(container) {
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       if (node.parentElement?.matches(special)) return NodeFilter.FILTER_REJECT;
-      return node.nodeType === Node.TEXT_NODE || node.matches(special)
+      return node.nodeType === Node.TEXT_NODE || node.matches(special) || node.matches('br, tr, th, td')
         ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
     }
   });
   while (walker.nextNode()) {
     const node = walker.currentNode;
+    // Separators belong to the quote, but have no text offsets of their own.
+    // Ignore the whitespace Marked inserts between table rows and cells.
+    if (node.nodeName === 'BR' || node.nodeName === 'TR') {
+      if (node.nodeName === 'BR' || !source.endsWith('\n')) source += '\n';
+      continue;
+    }
+    if (node.nodeName === 'TD' || node.nodeName === 'TH') {
+      if (node.previousElementSibling) source += '\t';
+      continue;
+    }
+    if (node.nodeType === Node.TEXT_NODE && node.parentElement.matches('table, thead, tbody, tfoot, tr')) {
+      raw += node.length;
+      continue;
+    }
     const equation = node.dataset?.equation;
     const rawText = node.textContent;
     const text = equation || (node.nodeType === Node.TEXT_NODE ? rawText : '');

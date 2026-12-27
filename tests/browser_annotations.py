@@ -170,6 +170,36 @@ class AnnotationBrowserTests(unittest.TestCase):
         doc.locator(".math-display").last.click()
         expect(p.locator("#bubble-quote")).to_have_text(f"“{formula}”")
 
+    def test_markdown_data_keeps_row_cell_and_line_boundaries(self):
+        path = server.MATERIALS_DIR / "data.md"
+        path.write_bytes((
+            "| Sample | Mass | Volume |\n|---|---|---|\n| A | 12 | 3 |\n| B | 1 | 23 |\n\n"
+            "<table><tr><td>12</td><td>3</td></tr><tr><td>1</td><td>23</td></tr></table>\n\n"
+            "Sample<br>12\n3\n\n"
+            "```python\r\n# imports\r\nprint(123)\r\n```"
+        ).encode())
+        self.open(path.name)
+        p = self.page
+        doc = p.locator("#paper-content")
+        elements = [doc.locator("table").first, doc.locator("table").last,
+                    doc.locator("p").first, doc.locator(".code-block-wrapper")]
+        expected = ["Sample\tMass\tVolume\nA\t12\t3\nB\t1\t23", "12\t3\n1\t23",
+                    "Sample\n12\n3", "# imports\nprint(123)"]
+        for el, text in zip(elements, expected):
+            self.select_text(el)
+            p.locator("#btn-ann-write-note").click()
+            expect(p.locator("#bubble-quote")).to_have_css("white-space", "pre-wrap")
+            self.assertEqual(p.locator("#bubble-quote").text_content(), f"“{text}”")
+            p.locator("#bubble-btn-close").click()
+            expect(p.locator("#save-state")).to_have_text("已保存")
+        notes = self.store.read(self.reading)[1]["annotations"]
+        self.assertEqual([ann["text"] for ann in notes], expected)
+        p.reload()
+        p.locator("#btn-toggle-reader").click()
+        for el, note in zip(elements, notes):
+            expect(el.locator("mark").first).to_have_attribute("data-ann-id", note["id"])
+        expect(doc.locator("td mark")).to_have_count(10)
+
     def test_markdown_repeat_text_restore_edit_and_delete(self):
         self.open("paper.md")
         p = self.page

@@ -6200,6 +6200,8 @@ function updateStatus(text) {
  */
 function highlightCode(code, lang = 'c') {
   if (!code) return '';
+  // Keep CRLF together before wrapping line comments in syntax spans.
+  code = code.replace(/\r\n?/g, '\n');
   const safeLang = (lang || 'c').toLowerCase().trim();
   let str = escapeHtml(code);
 
