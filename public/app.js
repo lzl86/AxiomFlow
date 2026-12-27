@@ -1,3 +1,4 @@
+import { documentDigest, findSourceDocument, matchesDocument, sourceVersions } from './document_sources.js';
 import { PdfPages } from './pdf_pages.js';
 import { markdownQuote, renderMarkdownAnnotations } from './markdown_annotations.js';
 import { GraphSession, requestJson } from './workspace.js';
@@ -49,6 +50,7 @@ let startPan = { x: 0, y: 0 };
 
 // 拖拽与连线临时状态
 let draggingNodeId = null;
+let resizingNodeId = null;
 let dragOffset = { x: 0, y: 0 };
 let dragStartPos = { x: 0, y: 0 };
 let isActuallyDragging = false;
@@ -268,6 +270,7 @@ function activateWorkspace(next) {
 
 function acceptWorkspaceUpdate(session, { invalidated = false } = {}) {
   if (session !== workspace) return;
+  closePortPopover();
   const oldIds = new Set(graph.nodes.map(n => n.id));
   const previousDoc = graph.activeDoc?.url;
   graph = session.graph;
@@ -376,10 +379,15 @@ async function saveGraph(markDirty = true) {
   }
 }
 
-function debouncedSave() {
-  if (!workspace) return;
+function markGraphDirty() {
+  if (!workspace || workspace.dirty) return;
   workspace.dirty = true;
   setSaveState('dirty');
+}
+
+function debouncedSave() {
+  if (!workspace) return;
+  markGraphDirty();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveGraph(false), 350);
 }
@@ -396,7 +404,7 @@ function startVersionPolling() {
   setInterval(async () => {
     const session = workspace;
     const canRefresh = () => session === workspace && !switching && !session.dirty && !session.pending &&
-      !draggingNodeId && !isPanning && !connectingSourceId && !unpluggingState &&
+      !draggingNodeId && !resizingNodeId && !isPanning && !connectingSourceId && !unpluggingState &&
       !document.activeElement?.matches('input, textarea, [contenteditable=true]');
     if (polling || !session || !canRefresh() || document.hidden) return;
     polling = true;
@@ -719,22 +727,34 @@ function createNodeElement(node, incomingCount) {
       e.preventDefault();
       const startX = e.clientX;
       const initialWidth = div.offsetWidth;
+      const session = workspace;
+      resizingNodeId = node.id;
       div.style.transition = 'none';
 
       const onMouseMove = (moveEv) => {
+        // A completed generation or save conflict may replace both the DOM and
+        // graph while the pointer is down. Always resize the current card.
+        if (workspace !== session) return;
+        const live = graph.nodes.find(n => n.id === node.id);
+        const card = nodeElements.get(node.id);
+        if (!live || !card) return;
         const deltaX = (moveEv.clientX - startX) / (zoom || 1);
         const newWidth = Math.max(300, Math.min(960, Math.round(initialWidth + deltaX)));
-        div.style.width = newWidth + 'px';
-        node.width = newWidth;
+        card.style.width = newWidth + 'px';
+        live.width = newWidth;
+        markGraphDirty();
         updateConnectedEdges(node.id);
       };
 
       const onMouseUp = () => {
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
-        div.style.transition = '';
+        resizingNodeId = null;
+        if (workspace !== session) return;
+        const card = nodeElements.get(node.id);
+        if (card) card.style.transition = '';
         updateConnectedEdges(node.id);
-        saveGraph();
+        saveGraph(false);
       };
 
       window.addEventListener('mousemove', onMouseMove);
@@ -1538,7 +1558,9 @@ async function generateAnswerForNode(node) {
     if (workspace !== session) return;
     if (data.ok) {
       // The server already committed the answer. Never blindly save our original graph over it.
-      if (session.pending || session.dirty) await saveGraph(false);
+      // Merge a live drag with the new answer, leaving the write to mouseup.
+      const editingCard = draggingNodeId || resizingNodeId;
+      if ((session.pending || (session.dirty && !editingCard)) && !await saveGraph(false)) return;
       if (workspace === session) {
         await session.refresh(() => workspace === session && !session.pending);
         if (workspace === session) updateStatus(`${currentConfig.model} 已为 #${node.id} 生成解答`);
@@ -1892,7 +1914,7 @@ async function initDocumentSystem() {
       const type = selectedOpt.dataset.type || (url.toLowerCase().endsWith('.pdf') ? 'pdf' : 'markdown');
       const name = selectedOpt.dataset.name || selectedOpt.innerText;
       const title = selectedOpt.dataset.title || name;
-      await switchActiveDocument({ url, type, name, title }, true);
+      await switchActiveDocument({ url, type, name, title });
     };
   }
 
@@ -1917,7 +1939,12 @@ function renderDocSelectorOptions() {
   if (!selector) return;
   selector.innerHTML = '';
 
-  if (materialsCatalog.length === 0) {
+  const active = graph.activeDoc;
+  if (active?.url && !materialsCatalog.some(item => item.url === active.url || item.name === active.name)) {
+    const missing = new Option("原文缺失 · " + (active.name || active.title || active.url), "", true, true);
+    missing.disabled = true;
+    selector.appendChild(missing);
+  } else if (materialsCatalog.length === 0) {
     selector.innerHTML = '<option value="">(资产库暂无文献)</option>';
     return;
   }
@@ -1938,50 +1965,41 @@ function renderDocSelectorOptions() {
 }
 
 // 切换当前活跃文献资产
-async function switchActiveDocument(docInfo, resetProgress = false) {
-  if (!docInfo || !docInfo.url) return;
-
-  if (!graph.activeDoc || graph.activeDoc.url !== docInfo.url) {
-    graph.activeDoc = { drawerWidth: drawer.style.width };
+async function switchActiveDocument(docInfo) {
+  if (!docInfo?.url) return;
+  if (breakpointSaveTimer) rememberReadingPosition();
+  const previous = graph.activeDoc;
+  if (previous?.url && previous.url !== docInfo.url && reader?.hash) {
+    graph.readingPositions ??= {};
+    graph.readingPositions[previous.url] = { ...previous, doc_sha256: reader.hash };
   }
-  graph.activeDoc.url = docInfo.url;
-  graph.activeDoc.type = docInfo.type || (docInfo.url.toLowerCase().endsWith('.pdf') ? 'pdf' : 'markdown');
-  graph.activeDoc.name = docInfo.name || docInfo.title;
-  graph.activeDoc.title = docInfo.title || docInfo.name;
-
-  if (resetProgress) {
-    graph.activeDoc.currentPage = 1;
-    graph.activeDoc.scrollTop = 0;
-  }
-
+  const position = graph.readingPositions?.[docInfo.url];
+  graph.activeDoc = {
+    ...position, drawerWidth: drawer.style.width, url: docInfo.url,
+    type: docInfo.type || (docInfo.url.toLowerCase().endsWith('.pdf') ? 'pdf' : 'markdown'),
+    name: docInfo.name || docInfo.title, title: docInfo.title || docInfo.name
+  };
   debouncedSave();
-  renderDocSelectorOptions();
-
-  if (graph.activeDoc.type === 'pdf') {
-    await loadPdfDocument(graph.activeDoc.url, graph.activeDoc.title, graph.activeDoc);
-  } else {
-    await loadMarkdownDocument(graph.activeDoc.url, graph.activeDoc.title, graph.activeDoc);
-  }
-  updateReaderAnnotationCount();
-  renderAllVisibleAnnotations();
+  await restoreSessionActiveDoc();
 }
 
 // 恢复当前课题绑定的文献资产与断点
 async function restoreSessionActiveDoc() {
   const activeDoc = graph.activeDoc;
-  if (activeDoc && activeDoc.url) {
+  if (activeDoc?.url) {
     renderDocSelectorOptions();
-    if (activeDoc.type === 'pdf') {
-      await loadPdfDocument(activeDoc.url, activeDoc.title || activeDoc.name, activeDoc);
-    } else {
-      await loadMarkdownDocument(activeDoc.url, activeDoc.title || activeDoc.name, activeDoc);
-    }
+    const load = activeDoc.type === 'pdf' ? loadPdfDocument : loadMarkdownDocument;
+    const ready = load(activeDoc.url, activeDoc.title || activeDoc.name, activeDoc);
+    const current = reader;
+    current.ready = ready;
+    await ready;
+    if (reader !== current) return;
   } else {
     // Browsing the session list must not attach a document or change the revision.
     const visible = activeTab === 'reader' && drawer.classList.contains('open');
     const defaultItem = materialsCatalog.find(m => m.type === 'pdf') || materialsCatalog[0];
     if (visible && defaultItem) {
-      await switchActiveDocument(defaultItem, false);
+      await switchActiveDocument(defaultItem);
     } else {
       startReading('markdown', '未选择文献');
       isRestoringBreakpoint = false;
@@ -2018,7 +2036,7 @@ async function handleUploadMaterialFile(file) {
     if (!res.ok || !data.ok || !data.material) throw new Error(data.error || '上传失败');
     await loadMaterialsCatalog();
     if (sessionId !== currentSessionId || previousUrl !== graph.activeDoc?.url) return;
-    await switchActiveDocument(data.material, true);
+    await switchActiveDocument(data.material);
     if (sessionId !== currentSessionId || data.material.url !== graph.activeDoc?.url) return;
     openDrawer('reader');
     updateStatus(`已上传并绑定《${data.material.name}》`);
@@ -2034,6 +2052,8 @@ function rememberReadingPosition() {
   breakpointSaveTimer = null;
   if (isRestoringBreakpoint || !graph.activeDoc || !reader || reader.session !== workspace) return;
   const doc = graph.activeDoc;
+  if (!reader.hash) return;
+  doc.doc_sha256 = reader.hash;
   if (currentDocMode === 'pdf' && pdfPages?.slots.size) {
     const scroller = document.getElementById('pdf-view-container');
     if (!scroller.clientWidth) return;
@@ -2073,6 +2093,7 @@ function startReading(mode, title) {
   pdfPages = null;
   reader?.loading?.destroy().catch(() => {});
   reader = { session: workspace, controller: new AbortController() };
+  document.getElementById('reader-source-warning').hidden = true;
   document.getElementById("btn-ai-outline").disabled = false;
   currentPdfDoc = null;
   currentPdfOutline = [];
@@ -2106,16 +2127,36 @@ function switchDocMode(mode) {
   if (!pdf) document.getElementById('btn-close-outline').click();
 }
 
+function showSourceWarning() {
+  const warning = document.getElementById('reader-source-warning');
+  warning.textContent = '文件与保存的原文不符，已暂停定位旧出处。请打开或上传原文件。';
+  warning.hidden = false;
+}
+
+async function readDocument(url, current, saved) {
+  const res = await fetch(url, { signal: current.controller.signal, cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const bytes = await res.arrayBuffer();
+  const hash = await documentDigest(bytes);
+  if (current !== reader) return {};
+  current.hash = hash;
+  current.versions = sourceVersions(graph.nodes);
+  const expected = saved?.doc_sha256 || current.versions.get(saved?.name);
+  if (expected && expected !== hash) {
+    showSourceWarning();
+    return { bytes, position: null };
+  }
+  return { bytes, position: saved };
+}
+
 async function loadMarkdownDocument(url, docTitle, savedState = null) {
   const current = startReading('markdown', docTitle);
   const container = document.getElementById('paper-content');
   try {
-    const res = await fetch(url, { signal: current.controller.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const text = await res.text();
+    const { bytes, position } = await readDocument(url, current, savedState);
     if (current !== reader) return;
-    container.innerHTML = renderMarkdown(text);
-    container.scrollTop = savedState?.scrollTop || 0;
+    container.innerHTML = renderMarkdown(new TextDecoder().decode(bytes));
+    container.scrollTop = position?.scrollTop || 0;
     updateStatus(`已载入文献: ${docTitle}`);
   } catch (error) {
     if (current !== reader) return;
@@ -2133,10 +2174,9 @@ async function loadPdfDocument(source, docTitle, savedState = null) {
     updateStatus(`正在载入 PDF: ${docTitle}`);
     // Abort the HTTP transfer before starting a PDF.js worker. Terminating a
     // worker while its URL request is pending can leave an unhandled rejection.
-    const response = await fetch(source, { signal: current.controller.signal });
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    const bytes = await response.arrayBuffer();
+    const { bytes, position } = await readDocument(source, current, savedState);
     if (reader !== current) return;
+    savedState = position;
     current.loading = window.pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
     const doc = await current.loading.promise;
     if (current !== reader) return;
@@ -2451,7 +2491,7 @@ async function requestAiOutline(aiFallback = false) {
       signal: current.controller.signal,
       method: 'POST',
       headers: modelHeaders(),
-      body: JSON.stringify({ doc_name: docName, ai_fallback: aiFallback })
+      body: JSON.stringify({ doc_name: docName, doc_sha256: current.hash, ai_fallback: aiFallback })
     });
     const data = await res.json();
     if (reader !== current) return;
@@ -2532,6 +2572,8 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
   const page = currentDocMode === 'pdf' ? (targetPage || currentPdfPageNum || 1) : 1;
   const sessionId = currentSessionId;
   const docUrl = graph.activeDoc?.url;
+  const sourceReader = reader;
+  if (!sourceReader?.hash) return;
   updateStatus(`正在提取文献《${docName}》第 P.${page} 页前后邻域物理切片...`);
 
   try {
@@ -2545,12 +2587,13 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
       })
     });
     const data = await res.json();
-    if (request !== inquiryRequest || sourceWorkspace !== workspace ||
+    if (sourceReader !== reader || request !== inquiryRequest || sourceWorkspace !== workspace ||
         sessionId !== currentSessionId || docUrl !== graph.activeDoc?.url) return;
     if (!data.ok) {
       throw new Error(data.error || '提取切片失败');
     }
 
+    if (data.doc_sha256 !== sourceReader.hash) throw new Error('磁盘上的文献已变化，请重新打开后核对原文。');
     const { ok, ...snapshot } = data;
     neighborhoodActiveContext = { ...snapshot, chapterTitle };
     const pages = evidencePages(snapshot);
@@ -2633,32 +2676,28 @@ window.jumpToNodeSourceAnchor = async function(nodeId, event) {
   const sa = node?.source_anchor || node?.annotation_ref || node?.ocrSource;
   if (!sa) return;
 
-  const docItem = materialsCatalog.find(m => m.name === sa.doc_name);
+  const docItem = findSourceDocument(sa, materialsCatalog, graph, reader?.hash);
   if (!docItem) {
     alert(sa.excerpt || node.excerpt ? '未找到原文文件，可在节点详情中查看保存的文献片段。' : '未找到原文文件，请恢复该文件后重试。');
     return;
   }
   const sourceWorkspace = workspace;
   openDrawer('reader');
-  if (graph.activeDoc?.name !== docItem.name) {
-    await switchActiveDocument(docItem, true);
-  }
-  if (workspace !== sourceWorkspace || graph.activeDoc?.name !== docItem.name) return;
-  const annotation = sa.id && documentAnnotations().find(ann => ann.id === sa.id);
-  if (annotation) {
-    const current = reader;
-    requestAnimationFrame(() => {
-      if (reader === current && activeTab === 'reader') jumpToAnnotation(annotation);
-    });
+  if (graph.activeDoc?.url !== docItem.url) await switchActiveDocument(docItem);
+  const current = reader;
+  await current?.ready;
+  // Opening a drawer restores the reading position on the next frame. An
+  // explicit source jump must take precedence, including during a slow load.
+  await new Promise(requestAnimationFrame);
+  if (!current || reader !== current || workspace !== sourceWorkspace ||
+      graph.activeDoc?.url !== docItem.url || activeTab !== 'reader' || !current.hash) return;
+  if (sa.doc_sha256 && sa.doc_sha256 !== current.hash) {
+    showSourceWarning();
     return;
   }
-  if (docItem.type !== 'pdf') return;
-
-  const targetPage = sa.target_page || (sa.page_range && sa.page_range[0]) || 1;
-  setTimeout(() => {
-    if (workspace !== sourceWorkspace || graph.activeDoc?.name !== docItem.name) return;
-    jumpToOutlinePage(targetPage);
-  }, 160);
+  const annotation = sa.id && documentAnnotations().find(ann => ann.id === sa.id);
+  if (annotation) jumpToAnnotation(annotation);
+  else if (docItem.type === 'pdf') jumpToOutlinePage(sa.target_page || sa.page_range?.[0] || 1);
 };
 
 // 点击目录大纲平滑跳转并光效高亮目标页
@@ -2939,12 +2978,9 @@ let currentAnnSearchQuery = '';
 let resumeBannerTimer = null;
 
 function documentAnnotations() {
-  const doc = graph.activeDoc;
-  // Some old notes have only a title or are associated with the session.
-  return (graph.annotations || []).filter(a => {
-    if (a.docUrl) return a.docUrl === doc?.url;
-    return !a.docTitle || a.docTitle === doc?.title || a.docTitle === doc?.name;
-  });
+  if (!reader?.hash || reader.session !== workspace) return [];
+  return (graph.annotations || []).filter(note =>
+    matchesDocument(note, graph.activeDoc, reader.hash, reader.versions));
 }
 
 // 渲染单个页槽内的批注高亮与标记徽章
@@ -3317,7 +3353,7 @@ function pushAnnotationToCanvas(ann) {
   const title = `[${meta.icon} ${meta.label}] ${rawTitle}`;
   // Preserve the quote separately from the user's interpretation. Only attach
   // a document jump when the annotation itself identifies a known document.
-  const doc = ann.docUrl && materialsCatalog.find(item => item.url === ann.docUrl);
+  const doc = ann.docUrl && graph.activeDoc;
   const page = ann.page || 1;
 
   const newX = 320 + (Math.random() * 80 - 40);
@@ -3329,7 +3365,7 @@ function pushAnnotationToCanvas(ann) {
     title: title,
     excerpt: ann.text || '',
     annotation_note: ann.note || '',
-    annotation_ref: { id: ann.id, doc_name: doc?.name || '', target_page: page },
+    annotation_ref: { id: ann.id, doc_name: doc?.name || '', doc_sha256: reader?.hash, target_page: page },
     question: isQuestion ? (ann.note?.trim() || '请解释这段原文的含义和依据。') : '',
     response: '',
     status: 'idle',
@@ -3588,6 +3624,7 @@ function createAnnotationFromPending(status = 'confused', openBubble = false) {
   const newAnn = {
     id: `ann_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
     docUrl: graph.activeDoc ? graph.activeDoc.url : '',
+    doc_sha256: reader?.hash,
     docTitle: currentDocTitle || '',
     page: p.pageNum,
     text: p.text,
@@ -3938,7 +3975,7 @@ function setupPdfSnipper() {
       title: `图表切片 · P.${targetPageNum}`,
       imageUrl: dataUrl,
       ocrSource: {
-        doc_name: docName, target_page: targetPageNum,
+        doc_name: docName, doc_sha256: reader?.hash, target_page: targetPageNum,
         pageWidth: canvas.width, pageHeight: canvas.height,
         x: cropX, y: cropY, width: cropW, height: cropH
       },
@@ -4339,6 +4376,7 @@ function setupEventListeners() {
       if (node) {
         node.x = worldPos.x - dragOffset.x;
         node.y = worldPos.y - dragOffset.y;
+        markGraphDirty();
       }
     } else if (connectingSourceId) {
       tempMousePos = screenToWorld(e.clientX, e.clientY);
@@ -5581,9 +5619,20 @@ function showPortInPopover(targetId, clientX, clientY) {
     closePortPopover();
   });
 
+  // A rewire keeps the edge ID. A stale menu must never cut the new target.
+  function currentIncoming() {
+    if (!popover.isConnected) return false;
+    const latest = graph.edges.filter(edge => edge.target === targetId);
+    if (latest.length === incoming.length && latest.every((edge, i) => edge === incoming[i])) return true;
+    closePortPopover();
+    showToastNotification('流入依赖已变化，请重新打开菜单。');
+    return false;
+  }
+
   popover.querySelectorAll('.btn-cut, .port-in-popover-item').forEach(el => {
     el.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (!currentIncoming()) return;
       const edgeId = el.dataset.edgeId;
       if (edgeId) {
         const ed = (graph.edges || []).find(x => x.id === edgeId);
@@ -5600,6 +5649,7 @@ function showPortInPopover(targetId, clientX, clientY) {
   if (btnCutAll) {
     btnCutAll.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (!currentIncoming()) return;
       const edgesToDelete = incoming.map(ed => ed.id);
       deleteEdges(new Set(edgesToDelete));
       closePortPopover();
@@ -6089,10 +6139,8 @@ function deleteNode(id) {
     graphHistory.length = 0;
     graph.nodes = graph.nodes.filter(n => n.id !== id);
     graph.edges = graph.edges.filter(e => e.source !== id && e.target !== id);
-    if (selectedNodeId === id) {
-      selectedNodeId = null;
-      updateContextInspector();
-    }
+    if (selectedNodeId === id) selectedNodeId = null;
+    updateContextInspector(true);
     saveGraph();
     renderNodes();
     requestAnimationFrame(() => renderEdges());

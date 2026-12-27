@@ -44,15 +44,23 @@ def validate_records(graph):
     if not isinstance(graph, dict):
         raise ValueError("图谱必须是对象")
     _check_text(graph, ("project",))
-    doc = graph.get("activeDoc")
-    if doc is not None:
+    positions = graph.get("readingPositions", {})
+    if not isinstance(positions, dict):
+        raise ValueError("文献阅读进度必须按地址登记")
+    for url, position in positions.items():
+        if not url or not isinstance(position, dict) or position.get("url") != url:
+            raise ValueError("文献阅读进度与地址不符")
+    docs = list(positions.values())
+    if graph.get("activeDoc") is not None:
+        docs.append(graph["activeDoc"])
+    for doc in docs:
         if not isinstance(doc, dict):
             raise ValueError("当前阅读文献必须是对象")
-        _check_text(doc, ("name", "url", "title", "type", "drawerWidth"))
+        _check_text(doc, ("name", "url", "title", "type", "drawerWidth", "doc_sha256"))
         _check_material_url(doc.get("url"))
         if "currentPage" in doc and (type(doc["currentPage"]) is not int or doc["currentPage"] < 1):
             raise ValueError("阅读页码必须是正整数")
-        for key in ("scrollTop", "userScale"):
+        for key in ("scrollTop", "userScale", "zoomRatio", "pageOffset"):
             if doc.get(key) is not None and not _is_number(doc[key]):
                 raise ValueError("阅读进度和缩放必须是有限数值")
     _check_records(graph.get("nodes"), "节点")
@@ -68,6 +76,7 @@ def validate_records(graph):
         if source is not None:
             if not isinstance(source, dict) or not isinstance(source.get("doc_name"), str):
                 raise ValueError("切片出处必须包含文档名")
+            _check_text(source, ("doc_sha256",))
             if type(source.get("target_page")) is not int or source["target_page"] < 1:
                 raise ValueError("切片页码必须是正整数")
         for key in ("x", "y", "width"):
@@ -77,12 +86,12 @@ def validate_records(graph):
         if anchor is not None:
             if not isinstance(anchor, dict):
                 raise ValueError("文献锚点必须是对象")
-            _check_text(anchor, ("doc_name", "excerpt", "chapterTitle"))
+            _check_text(anchor, ("doc_name", "excerpt", "chapterTitle", "doc_sha256"))
         ref = node.get("annotation_ref")
         if ref is not None:
             if not isinstance(ref, dict):
                 raise ValueError("批注出处必须是对象")
-            _check_text(ref, ("id", "doc_name"))
+            _check_text(ref, ("id", "doc_name", "doc_sha256"))
         origin = node.get("excerpt_origin")
         if origin is not None:
             if not isinstance(origin, dict) or origin.get("kind") not in ("answer", "ocr", "canvas"):
@@ -95,7 +104,7 @@ def validate_records(graph):
 
     for ann in graph.get("annotations", []):
         # Some older notes predate docUrl and may have no highlight geometry.
-        _check_text(ann, ("docUrl", "docTitle", "text", "note", "status"))
+        _check_text(ann, ("docUrl", "docTitle", "text", "note", "status", "doc_sha256"))
         _check_material_url(ann.get("docUrl"))
         if "page" in ann and (type(ann["page"]) is not int or ann["page"] < 1):
             raise ValueError("批注页码必须是正整数")

@@ -68,6 +68,42 @@ class ReaderBrowserTests(unittest.TestCase):
     def select(self, name):
         self.page.select_option("#doc-selector", label=name)
 
+    def test_switching_documents_preserves_each_position(self):
+        page = self.page
+        for name, target in [("first.pdf", 6), ("second.pdf", 4)]:
+            self.select(name)
+            expect(page.locator("#pdf-slot-1 canvas")).to_be_in_viewport()
+            with page.expect_response(lambda r: "/api/graph?" in r.url and r.request.method == "POST"
+                                      and r.request.post_data_json["activeDoc"].get("currentPage") == target):
+                page.locator(f"#pdf-slot-{target}").evaluate(
+                    "slot => slot.scrollIntoView({block:'start', behavior:'instant'})"
+                )
+        for name, target in [("first.pdf", 6), ("second.pdf", 4)]:
+            self.select(name)
+            expect(page.locator(f"#pdf-slot-{target} canvas")).to_be_in_viewport()
+            expect(page.locator("#pdf-page-input")).to_have_value(str(target))
+
+    def test_source_jump_waits_for_document_load(self):
+        page = self.page
+        node = dict(id="q", kind="question", x=20, y=70, question="Why?",
+                    source_anchor=dict(doc_name="first.pdf", target_page=6))
+        self.store.mutate(None, lambda g: g.update(nodes=[node]))
+        page.reload()
+        page.locator("#btn-toggle-reader").click()
+        held = []
+        page.route("**/materials/first.pdf", lambda route: held.append(route), times=1)
+        with page.expect_request("**/materials/first.pdf"):
+            self.select("first.pdf")
+        try:
+            page.locator(".node-source-anchor-badge").click()
+            # The old fixed delay of 160 ms fired before PDF.js had a document.
+            page.wait_for_timeout(350)
+        finally:
+            for route in held:
+                route.continue_()
+        expect(page.locator("#pdf-slot-6 canvas")).to_be_in_viewport()
+        expect(page.locator("#pdf-page-input")).to_have_value("6")
+
     def test_stale_document_response_does_not_overwrite_selection(self):
         for old, current, target, expected in [
             ("slow.md", "fast.md", "#paper-content", "Fast Markdown"),

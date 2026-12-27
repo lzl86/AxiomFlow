@@ -1,4 +1,6 @@
 """Opt-in browser regression for PDF upload, delayed generation and regeneration."""
+from contextlib import ExitStack
+import hashlib
 import io
 import json
 import unittest
@@ -12,6 +14,62 @@ from test_evidence import make_pdf
 
 
 class BrowserEvidenceTests(unittest.TestCase):
+    def restore_backup(self, *, collision):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        url, _ = stack.enter_context(run_app())
+        if collision:
+            (server.MATERIALS_DIR / "paper.pdf").write_bytes(make_pdf(b"Different", leading_blank=True))
+        original = make_pdf(b"Original", leading_blank=True)
+        # The old note and active document have only URLs. The paper question
+        # is the sole record that can distinguish two files with the same name.
+        doc = dict(name="paper.pdf", title="paper", type="pdf", url="/materials/paper.pdf")
+        anchor = dict(doc_name=doc["name"], target_page=2, included_pages=[2],
+                      doc_sha256=hashlib.sha256(original).hexdigest(), excerpt="=== 第 2 页 ===\nOriginal")
+        note = dict(id="old", page=2, docUrl=doc["url"], text="Original", note="Saved note",
+                    rects=[dict(x=0.05, y=0.45, w=0.25, h=0.05)])
+        node = dict(id="q", kind="question", x=30, y=70, question="Why?", source_anchor=anchor)
+        graph = dict(activeDoc=doc, nodes=[node], edges=[], annotations=[note])
+        browser = launch_browser(stack.enter_context(sync_playwright()))
+        stack.callback(browser.close)
+        page = browser.new_page(viewport={"width": 1600, "height": 960})
+        page.set_default_timeout(6500)
+        page.goto(url)
+        page.locator("body:not([inert])").wait_for()
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.locator("#session-file").set_input_files({
+            "name": "backup.json", "mimeType": "application/json", "buffer": json.dumps(graph).encode()
+        })
+        page.locator(".node-source-anchor-badge").wait_for()
+        page.locator("#btn-toggle-reader").click()
+        return page, original
+
+    def test_recovered_annotations_follow_original_bytes(self):
+        page, original = self.restore_backup(collision=True)
+        expect(page.locator("#reader-ann-count")).to_have_text("0")
+        expect(page.locator(".pdf-ann-badge")).to_have_count(0)
+        page.locator("#input-upload-file").set_input_files({
+            "name": "paper.pdf", "mimeType": "application/pdf", "buffer": original
+        })
+        selected = page.locator("#doc-selector option:checked")
+        expect(selected).to_have_text("paper (2).pdf")
+        expect(page.locator("#reader-ann-count")).to_have_text("1")
+        page.select_option("#doc-selector", label="sample_paper.md")
+        expect(page.locator("#paper-content h1")).to_be_visible()
+        page.locator(".node-source-anchor-badge").click()
+        expect(selected).to_have_text("paper (2).pdf")
+        expect(page.locator("#pdf-slot-2 .textLayer")).to_contain_text("Original")
+        badge = page.locator('#pdf-slot-2 .pdf-ann-badge[data-ann-id="old"]')
+        expect(badge).to_be_in_viewport()
+        badge.click()
+        expect(page.locator("#bubble-note-input")).to_have_value("Saved note")
+
+    def test_missing_document_keeps_selector_unselected(self):
+        page, _ = self.restore_backup(collision=False)
+        expect(page.locator("#doc-selector")).to_have_value("")
+        page.select_option("#doc-selector", label="sample_paper.md")
+        expect(page.locator("#paper-content h1")).to_be_visible()
+
     def test_same_name_uploads_and_saved_evidence(self):
         prompts = []
         errors = []

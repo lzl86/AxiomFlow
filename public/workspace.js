@@ -56,7 +56,7 @@ function mergeRecords(base, local, remote, label) {
 // leave the local working copy intact until the user can recover it.
 export function mergeGraphs(base, local, remote) {
   const metadata = graph => {
-    const { nodes, edges, annotations, project, activeDoc, ...other } = graph;
+    const { nodes, edges, annotations, project, activeDoc, readingPositions, ...other } = graph;
     return other;
   };
   const result = mergeFields(...[base, local, remote].map(metadata));
@@ -65,6 +65,14 @@ export function mergeGraphs(base, local, remote) {
   const doc = local.activeDoc?.url && local.activeDoc.url === remote.activeDoc?.url
     ? local.activeDoc : mergeValue(base.activeDoc, local.activeDoc, remote.activeDoc, '当前文献');
   if (doc !== undefined) result.activeDoc = doc;
+  if (local.readingPositions || remote.readingPositions) {
+    // Keep each window's bookmark only for papers it actually moved in.
+    const positions = { ...remote.readingPositions };
+    for (const [url, state] of Object.entries(local.readingPositions || {})) {
+      if (!same(base.readingPositions?.[url], state)) positions[url] = state;
+    }
+    result.readingPositions = positions;
+  }
   for (const key of ['nodes', 'edges', 'annotations']) {
     result[key] = mergeRecords(base[key] || [], local[key] || [], remote[key] || [], key);
   }

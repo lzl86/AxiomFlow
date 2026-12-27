@@ -235,6 +235,15 @@ class RegenerationTests(unittest.TestCase):
             self.assertFalse(result["ok"])
         self.assertEqual(self.store.read(self.sid), before)
 
+    def test_ai_outline_checks_the_document_actually_opened(self):
+        path = self.materials / "paper.pdf"
+        path.write_bytes(b"another edition")
+        payload = {"doc_name": path.name, "ai_fallback": True,
+                   "doc_sha256": hashlib.sha256(b"original").hexdigest()}
+        with patch.object(server, "open_model") as model:
+            self.assertIn("文献已变化", self.post("/api/paper-outline", payload, 409)["error"])
+            model.assert_not_called()
+
     def test_ai_outline_page_numbers_must_match_the_source(self):
         raw = json.dumps([{"title": " Intro ", "page": 1}, {"title": "Earlier", "page": -5},
                           {"title": "Later", "page": 19, "level": 100},

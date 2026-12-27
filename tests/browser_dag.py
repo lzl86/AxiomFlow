@@ -1,6 +1,7 @@
 """End-to-end graph edits with real pointer events and disposable sessions."""
 import io
 import json
+import threading
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -46,7 +47,8 @@ class BrowserDagTests(unittest.TestCase):
         self.page.set_default_timeout(6000)
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
-        self.page.on("dialog", lambda dialog: (self.errors.append(dialog.message), dialog.dismiss()))
+        self.dismiss = lambda dialog: (self.errors.append(dialog.message), dialog.dismiss())
+        self.page.on("dialog", self.dismiss)
 
     def open_graph(self, cyclic=False, annotations=None):
         sid, graph, _ = self.store.read(None)
@@ -148,6 +150,128 @@ class BrowserDagTests(unittest.TestCase):
 
     def edges(self):
         return [(e["source"], e["target"]) for e in self.store.read(None)[1]["edges"]]
+
+    def peer(self):
+        page = self.browser.new_page(viewport=self.page.viewport_size)
+        self.addCleanup(page.close)
+        page.goto(self.url)
+        expect(page.locator(".edge-hitarea")).to_have_count(2)
+        self.page.bring_to_front()
+        return page
+
+    def test_remote_rewire_invalidates_open_cut_menu(self):
+        self.open_graph()
+        page = self.page
+        peer = self.peer()
+        page.locator('.port.in[data-node="c"]').click()
+        old_button = page.locator("#port-in-popover .btn-cut").element_handle()
+        with peer.expect_response(saved):
+            drag(peer, '.port.in[data-node="c"]', '.port.in[data-node="d"]')
+        expect(page.locator('.edge-hitarea[data-target="d"]')).to_have_count(1, timeout=8500)
+        expect(page.locator("#port-in-popover")).to_have_count(0)
+        # Even a queued click on the detached button must not cut the new target.
+        old_button.evaluate("button => button.click()")
+        expect(page.locator('.edge-hitarea[data-target="d"]')).to_have_count(1)
+        self.assertEqual(self.edges(), [("a", "b"), ("b", "d")])
+        self.assertFalse(self.errors, self.errors)
+
+    def test_delete_upstream_refreshes_preview_copy_and_generation(self):
+        page = self.page
+        page.add_init_script("""
+            Object.defineProperty(navigator, 'clipboard', {value: {
+                writeText: async text => { window.copied = text; }
+            }});
+        """)
+        self.open_graph()
+        page.locator('.node[data-id="b"] .node-title').click()
+        preview = page.locator(".prompt-preview-box")
+        expect(preview).to_contain_text("Q-a")
+        page.remove_listener("dialog", self.dismiss)
+        page.once("dialog", lambda d: d.accept())
+        with page.expect_response(saved):
+            page.locator('.node[data-id="a"] .node-btn-del').click()
+        expect(preview).not_to_contain_text("Q-a")
+        expect(preview).to_contain_text("Q-b")
+        page.locator("#btn-copy-prompt").click()
+        copied = page.evaluate("window.copied")
+        self.assertEqual(preview.text_content().strip(), copied.strip())
+        response = io.BytesIO(b'{"choices":[{"message":{"content":"DONE"}}]}')
+        with patch.object(server, "open_model", return_value=response):
+            with page.expect_request("**/api/generate") as req:
+                page.locator("#btn-trigger-generate").click()
+            expect(page.locator(".node[data-id=b]")).to_contain_text("DONE")
+        self.assertEqual(req.value.post_data_json["prompt"], copied)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_resize_merges_with_remote_edit_before_mouseup(self):
+        page = self.page
+        # Exercise the real periodic refresh deterministically while the pointer is down.
+        page.add_init_script("""
+            const start = window.setInterval;
+            window.setInterval = (fn, ms, ...args) => {
+                if (ms === 1200) window.pollVersion = fn;
+                return start(fn, ms, ...args);
+            };
+        """)
+        self.open_graph()
+        peer = self.peer()
+        peer.locator(".node[data-id=b] .node-title").click()
+        card = page.locator(".node[data-id=a]")
+        handle = card.locator(".node-resize-handle").bounding_box()
+        x, y = handle["x"] + handle["width"]/2, handle["y"] + handle["height"]/2
+        width = card.evaluate("el => el.offsetWidth")
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 100, y, steps=3)
+        first = card.evaluate("el => el.offsetWidth")
+        self.assertGreater(first, width)
+        with peer.expect_response(saved):
+            peer.locator("#node-edit-title").fill("Peer title")
+        page.evaluate("window.pollVersion()")
+        self.assertEqual(card.evaluate("el => el.offsetWidth"), first)
+        page.mouse.move(x + 150, y, steps=2)
+        final = card.evaluate("el => el.offsetWidth")
+        self.assertGreater(final, first)
+        with page.expect_response(lambda r: saved(r) and r.ok):
+            page.mouse.up()
+        nodes = self.store.read(None)[1]["nodes"]
+        self.assertEqual(nodes[0]["width"], final)
+        self.assertEqual(nodes[1]["title"], "Peer title")
+        self.assertFalse(self.errors, self.errors)
+
+    def test_generation_during_drag_preserves_movement_and_answer(self):
+        self.open_graph()
+        page = self.page
+        page.locator(".node[data-id=b] .node-title").click()
+        release = threading.Event()
+
+        def model(*args, **kwargs):
+            if not release.wait(15):
+                raise TimeoutError()
+            return io.BytesIO(b'{"choices":[{"message":{"content":"ANSWER"}}]}')
+
+        card = page.locator(".node[data-id=a]")
+        with patch.object(server, "open_model", model):
+            try:
+                with page.expect_request("**/api/generate"):
+                    page.locator("#btn-trigger-generate").click()
+                title = card.locator(".node-title").bounding_box()
+                page.mouse.move(title["x"] + 5, title["y"] + 5)
+                page.mouse.down()
+                page.mouse.move(title["x"] + 100, title["y"] + 80, steps=5)
+                page.wait_for_function("document.querySelector('.node[data-id=a]').offsetLeft > 50")
+                moved = card.evaluate("el => [el.offsetLeft, el.offsetTop]")
+            finally:
+                release.set()
+            expect(page.locator(".node[data-id=b]")).to_contain_text("ANSWER")
+        self.assertEqual(card.evaluate("el => [el.offsetLeft, el.offsetTop]"), moved)
+        with page.expect_response(lambda r: saved(r) and r.ok):
+            page.mouse.up()
+        nodes = self.store.read(None)[1]["nodes"]
+        self.assertEqual(nodes[1]["response"], "ANSWER")
+        for field, value in zip(("x", "y"), moved):
+            self.assertAlmostEqual(nodes[0][field], value, delta=1)
+        self.assertFalse(self.errors, self.errors)
 
     def test_undo_preserves_new_followup_and_restores_evidence_order(self):
         self.open_graph()

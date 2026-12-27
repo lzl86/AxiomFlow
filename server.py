@@ -1,3 +1,5 @@
+import hashlib
+import io
 import sys
 import os
 import json
@@ -644,11 +646,17 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 target_path = evidence.material_path(MATERIALS_DIR, req_data.get("doc_name"))
                 safe_name = target_path.name
                 ext = target_path.suffix.lower()
+                # Parse exactly the copy verified against the reader before
+                # sending any excerpts to a configured model.
+                raw = target_path.read_bytes()
+                expected = req_data.get("doc_sha256")
+                if expected and hashlib.sha256(raw).hexdigest() != expected:
+                    raise SessionError("文献已变化，请重新打开后核对原文。", 409)
                 outline_items = []
                 source = "native"
                 
                 if ext == ".pdf":
-                    reader = evidence.pdf_reader(str(target_path))
+                    reader = evidence.pdf_reader(io.BytesIO(raw))
                     total_pages = len(reader.pages)
                     
                     if not ai_fallback and reader.outline:
@@ -724,8 +732,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                         except ValueError:
                             return self._json({"ok": False, "error": "模型返回的目录格式无效。"}, 502)
                 else:
-                    with open(target_path, "r", encoding="utf-8", errors="replace") as f:
-                        lines = f.readlines()
+                    lines = raw.decode("utf-8-sig").splitlines()
                     for idx, line in enumerate(lines):
                         stripped = line.strip()
                         if stripped.startswith("#"):
