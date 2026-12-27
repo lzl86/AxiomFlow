@@ -166,7 +166,9 @@ class ReaderBrowserTests(unittest.TestCase):
         self.assertAlmostEqual(doc["pageOffset"], 0.32, delta=0.01)
         expect(page.locator("#pdf-page-input")).to_have_value("9")
         expect(page.locator("#pdf-slot-9 canvas")).to_be_in_viewport()
-        page.locator("#btn-resume-dismiss").click()
+        dismiss = page.get_by_role("button", name="关闭续读提示")
+        dismiss.evaluate("button => button.scrollIntoView({block: 'center', behavior: 'instant'})")
+        dismiss.click()
         offset = page.locator("#pdf-slot-9").evaluate("""slot => {
             const view = document.querySelector('#pdf-view-container');
             return (view.getBoundingClientRect().top - slot.getBoundingClientRect().top) / slot.offsetHeight;

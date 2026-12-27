@@ -260,21 +260,20 @@
           正在载入文献...
         </div>
 
+        <!-- 续读提示与 PDF 独立，避免聚焦按钮时滚动正文。 -->
+        <div id="reader-resume-banner" class="reader-resume-banner" style="display: none;">
+          <div class="resume-banner-content">
+            <span class="resume-icon">📍</span>
+            <span id="resume-banner-text">检测到上次阅读进度：第 1 页</span>
+          </div>
+          <div class="resume-banner-actions">
+            <button id="btn-resume-jump" class="btn btn-xs btn-primary">恢复阅读</button>
+            <button id="btn-resume-dismiss" class="btn btn-xs" aria-label="关闭续读提示">✕</button>
+          </div>
+        </div>
+
         <!-- 右侧 PDF 原生连续垂直滚动视图 (支持公式/插图秒级渲染与高精度截框) -->
         <div id="pdf-view-container" style="flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; position: relative; background: #0b0f19; border-radius: 6px; border: 1px solid var(--border-color); text-align: center; padding: 14px 0; overflow-anchor: none;">
-          <!-- 续读引导通知条 -->
-          <div class="resume-banner-overlay">
-            <div id="reader-resume-banner" class="reader-resume-banner" style="display: none;">
-              <div class="resume-banner-content">
-                <span class="resume-icon">📍</span>
-                <span id="resume-banner-text">检测到上次阅读进度：第 1 页</span>
-              </div>
-              <div class="resume-banner-actions">
-                <button id="btn-resume-jump" class="btn btn-xs btn-primary">恢复阅读</button>
-                <button id="btn-resume-dismiss" class="btn btn-xs">✕</button>
-              </div>
-            </div>
-          </div>
           <div id="pdf-continuous-scroll" style="display: block; position: relative; margin: 0 auto; text-align: center; width: 100%;">
             <!-- 动态按需渲染所有连续页 -->
           </div>
