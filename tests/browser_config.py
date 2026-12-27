@@ -50,7 +50,7 @@ class BrowserConfigTests(unittest.TestCase):
     def open_page(self):
         response = self.page.goto(self.base)
         self.assertIn("script-src 'self'", response.headers["content-security-policy"])
-        expect(self.page.locator("#paper-content h1")).to_have_count(1)
+        self.page.locator("body:not([inert])").wait_for()
 
     def test_credentials_are_never_repopulated_and_can_be_cleared(self):
         page = self.page
@@ -243,7 +243,9 @@ class BrowserConfigTests(unittest.TestCase):
             });
         """)
         self.open_page()
+        page.locator("#btn-toggle-reader").click()
         paper = page.locator("#paper-content")
+        expect(paper.locator("h1")).to_have_count(1)
         expect(paper.locator(".fake, #doc-action, [onclick]")).to_have_count(0)
         expect(paper.locator("strong")).to_have_text("bold")
         expect(paper.locator(".katex")).to_have_count(2)

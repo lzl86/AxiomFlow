@@ -1,0 +1,181 @@
+"""Annotations, view switching and reading positions in disposable sessions."""
+import io
+import unittest
+from contextlib import ExitStack
+
+from playwright.sync_api import expect, sync_playwright
+from pypdf import PdfReader, PdfWriter
+
+import server
+from browser_support import launch_browser, run_app
+from test_evidence import make_pdf
+
+
+class AnnotationBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        cls.browser = launch_browser(stack.enter_context(sync_playwright()))
+        stack.callback(cls.browser.close)
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.url, httpd = stack.enter_context(run_app())
+        self.store = httpd.sessions
+        self.other = self.store.create("Other")["activeId"]
+        self.reading = self.store.create("Reading")["activeId"]
+        writer = PdfWriter()
+        for n in range(1, 13):
+            writer.add_page(PdfReader(io.BytesIO(make_pdf(f"Page {n}".encode()))).pages[0])
+        writer.add_outline_item("Methods", 7)
+        writer.write(server.MATERIALS_DIR / "book.pdf")
+        (server.MATERIALS_DIR / "paper.md").write_text(
+            "# Notes\n\nFirst **quote** here\n\nSecond **quote** here\n\n"
+            + "\n\n".join(f"Paragraph {n} in the paper." for n in range(120)), encoding="utf-8"
+        )
+        self.errors = []
+        self.page = self.browser.new_page(viewport={"width": 1600, "height": 960})
+        stack.callback(self.page.close)
+        self.page.set_default_timeout(5500)
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("dialog", lambda dialog: (self.errors.append(dialog.message), dialog.dismiss()))
+
+    def open(self, name, annotations=None):
+        doc = {"url": f"/materials/{name}", "name": name, "title": name.split(".")[0],
+               "type": "pdf" if name.endswith(".pdf") else "markdown"}
+        self.store.mutate(self.reading, lambda g: g.update(activeDoc=doc, annotations=annotations or []))
+        self.page.goto(self.url)
+        self.page.locator("#btn-toggle-reader").click()
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def switch(self, sid):
+        self.page.locator("#btn-toggle-sidebar").click()
+        self.page.locator(f'.session-item[data-id="{sid}"]').click()
+        self.page.locator("body:not([inert])").wait_for()
+
+    def select_text(self, locator):
+        locator.wait_for()
+        locator.evaluate("""el => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+        }""")
+        expect(self.page.locator("#reader-annotation-toolbar")).to_be_visible()
+
+    def test_pdf_note_immediately_closed_and_switched_survives(self):
+        self.open("book.pdf")
+        p = self.page
+        p.locator("#btn-toggle-outline").click()
+        p.locator('.outline-item[data-page="8"]').click()
+        line = p.locator("#pdf-slot-8 .textLayer span").first
+        expect(line).to_be_in_viewport()
+        self.select_text(line)
+        p.locator("#btn-ann-write-note").click()
+        p.fill("#bubble-note-input", "Remember the methods")
+        p.locator("#bubble-btn-close").click()
+        self.switch(self.other)
+        self.assertFalse(self.store.read(self.other)[1]["annotations"])
+        self.switch(self.reading)
+        badge = p.locator("#pdf-slot-8 .pdf-ann-badge")
+        expect(badge).to_be_in_viewport()
+        badge.click()
+        expect(p.locator("#bubble-note-input")).to_have_value("Remember the methods")
+        self.assertEqual(self.store.read(self.reading)[1]["activeDoc"]["currentPage"], 8)
+
+    def test_markdown_repeat_text_restore_edit_and_delete(self):
+        self.open("paper.md")
+        p = self.page
+        self.select_text(p.locator("#paper-content strong").nth(1))
+        expect(p.locator("#selection-toolbar")).to_be_hidden()
+        p.locator("#btn-ann-write-note").click()
+        with p.expect_response(lambda r: "/api/graph?" in r.url and r.request.method == "POST"
+                               and "Second note" in r.request.post_data):
+            p.fill("#bubble-note-input", "Second note")
+            p.locator("#bubble-btn-close").click()
+        p.reload()
+        p.locator("#btn-toggle-reader").click()
+        expect(p.locator("#paper-content strong").nth(0).locator("mark")).to_have_count(0)
+        p.locator("#paper-content strong").nth(1).locator("mark").click()
+        expect(p.locator("#bubble-note-input")).to_have_value("Second note")
+        p.locator('.bubble-status-pill[data-status="inspired"]').click()
+        expect(p.locator("mark.md-ann-highlight.ann-status-inspired")).to_have_count(1)
+        p.locator("#bubble-btn-close").click()
+        p.locator("#btn-reader-annotations").click()
+        expect(p.locator(".ann-card-note")).to_contain_text("Second note")
+        p.locator(".btn-card-delete").click()
+        expect(p.locator("#paper-content mark")).to_have_count(0)
+        expect(p.locator("#reader-ann-count")).to_have_text("0")
+
+    def test_markdown_legacy_highlight_and_compact_navigation(self):
+        notes = [
+            {"id": "repeat", "text": "quote", "note": "Ambiguous", "docTitle": "paper"},
+            {"id": "end", "text": "Paragraph 117", "note": "Unique", "docTitle": "paper"},
+            {"id": "elsewhere", "text": "Paragraph 118", "docTitle": "another book"},
+        ]
+        self.open("paper.md", notes)
+        p = self.page
+        p.locator("#btn-drawer-compact").click()
+        expect(p.locator("#reader-ann-count")).to_have_text("2")
+        expect(p.locator("#paper-content mark")).to_have_count(1)
+        p.locator("#btn-reader-annotations").click()
+        p.locator('.ann-card-item[data-ann-id="end"]').click()
+        expect(p.locator("#pdf-annotations-panel")).to_be_hidden()
+        expect(p.locator("#paper-content mark")).to_be_in_viewport()
+        p.locator("#btn-reader-annotations").click()
+        p.locator('.ann-card-item[data-ann-id="repeat"]').click()
+        expect(p.locator("#bubble-note-input")).to_have_value("Ambiguous")
+
+    def test_filtered_navigation_and_legacy_note(self):
+        def note(num):
+            return {"id": f"a{num}", "page": num, "text": f"Page {num}", "note": f"Saved {num}",
+                    "status": "confused", "rects": [{"x": .05, "y": .45, "w": .2, "h": .05}]}
+
+        self.open("book.pdf", [note(1), note(9)])
+        p = self.page
+        p.locator("#btn-reader-annotations").click()
+        p.fill("#ann-search-input", "Saved 9")
+        expect(p.locator(".ann-card-item")).to_have_count(1)
+        p.locator("#btn-ann-jump-next").click()
+        expect(p.locator("#pdf-slot-9 .pdf-ann-badge")).to_be_in_viewport()
+        p.fill("#ann-search-input", "")
+        p.locator('.ann-card-item[data-ann-id="a1"]').click()
+        expect(p.locator("#pdf-slot-1 .pdf-ann-badge")).to_be_in_viewport()
+
+    def test_open_note_tracks_new_session_snapshot(self):
+        self.open("paper.md", [{"id": "a1", "text": "Second", "note": "Original"}])
+        p = self.page
+        mark = p.locator("#paper-content mark")
+        mark.click()
+        editor = p.locator("#bubble-note-input")
+        expect(editor).to_be_focused()
+        editor.blur()
+        self.store.mutate(self.reading, lambda g: g["annotations"][0].update(note="Remote edit"))
+        expect(mark).to_have_attribute("title", "Remote edit")
+        expect(editor).to_have_value("Remote edit")
+        p.locator('.bubble-status-pill[data-status="lost"]').click()
+        expect(p.locator("mark.ann-status-lost")).to_be_visible()
+
+    def test_markdown_saved_position_survives_reload_while_drawer_closed(self):
+        self.open("paper.md")
+        p = self.page
+        body = p.locator("#paper-content")
+        expect(body).to_contain_text("Paragraph 119")
+        p.locator("#btn-drawer-compact").click()
+        with p.expect_response(lambda r: "/api/graph?" in r.url and r.request.method == "POST"
+                               and '"scrollTop":910' in r.request.post_data):
+            body.evaluate("el => { el.scrollTop = 910; }")
+        p.reload()
+        p.locator("#btn-toggle-reader").click()
+        expect(body).to_have_js_property("scrollTop", 910)
+        expect(p.locator("#btn-drawer-compact.active")).to_be_visible()
+        p.locator('.drawer-tab[data-tab="inspector"]').click()
+        p.locator('.drawer-tab[data-tab="reader"]').click()
+        expect(body).to_have_js_property("scrollTop", 910)
+        expect(p.locator("#btn-drawer-compact.active")).to_be_visible()

@@ -27,7 +27,7 @@
       <!-- 当前课题胶囊指示器 -->
       <div class="session-badge" id="session-badge" title="当前活跃课题 (点击快速展开课题列表)">
         <span class="session-badge-icon">#</span>
-        <span id="current-session-title">定量相位成像</span>
+        <span id="current-session-title">正在载入课题…</span>
         <span class="session-badge-arrow">▾</span>
       </div>
     </div>
@@ -37,10 +37,10 @@
       <div class="status-pill-group" id="btn-status-pill" title="当前模型调度状态 (点击打开模型配置)">
         <div class="status-pill-badge" id="pill-reasoning" title="主推理模型">
           <span class="status-dot"></span>
-          <span class="pill-label"><span style="color: #818cf8; font-weight: 700;">[LLM]</span> <span id="status-reasoning-name">DeepSeek-V4</span></span>
+          <span class="pill-label"><span style="color: #818cf8; font-weight: 700;">[LLM]</span> <span id="status-reasoning-name">—</span></span>
         </div>
         <div class="status-pill-badge" id="pill-vision" title="视觉多模态模型">
-          <span class="pill-label"><span style="color: #38bdf8; font-weight: 700;">[VL]</span> <span id="status-vision-name">Qwen2.5-VL</span></span>
+          <span class="pill-label"><span style="color: #38bdf8; font-weight: 700;">[VL]</span> <span id="status-vision-name">—</span></span>
         </div>
       </div>
 
@@ -103,6 +103,12 @@
       <button id="btn-new-session" class="btn btn-primary btn-new-session" title="创建全新独立研究课题">
         <span>+ 新建研究课题</span>
       </button>
+      <div class="session-backups">
+        <button id="btn-export-session" class="btn">导出当前课题</button>
+        <button id="btn-import-session" class="btn">恢复副本</button>
+        <input id="session-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <small class="backup-hint">JSON 包含画布、批注和截图，原文献需单独备份。恢复时会新建课题。</small>
     </div>
     <div id="sessions-list" class="sessions-list">
       <!-- 动态注入课题项 -->
@@ -151,13 +157,13 @@
             <span>上传</span>
             <input type="file" id="input-upload-file" accept=".pdf,.txt,.md,.markdown,.json,.tex" style="display: none;">
           </label>
+          <button id="btn-reader-annotations" class="btn btn-xs" title="展开或收起文献批注">批注 (<span id="reader-ann-count">0</span>)</button>
         </div>
 
         <!-- PDF 页面导航与缩放 -->
         <div id="pdf-toolbar" class="pdf-compact-bar" style="display: none;">
           <div class="pdf-control-group">
             <button id="btn-toggle-outline" class="btn btn-xs" title="展开/收起文献章节目录大纲">目录</button>
-            <button id="btn-reader-annotations" class="btn btn-xs" title="当前文献批注统计 (点击在批注间连续定位)">批注 (<span id="reader-ann-count">0</span>)</button>
             <button id="btn-neighborhood-probe" class="btn btn-xs" style="background: rgba(99, 102, 241, 0.18); border-color: rgba(99, 102, 241, 0.4); color: #a5b4fc;" title="对当前阅读页执行前后2页邻域切片研读">邻域研读</button>
           </div>
           <div class="pdf-control-group">
@@ -180,12 +186,7 @@
           [摘录] 将圈选文字摘录至画布 (生成证据锚点)
         </button>
       </div>
-      <!-- 视图 1：Markdown 文本文档视图 -->
-      <div id="paper-content" style="font-size: 12.5px; line-height: 1.6; color: #cbd5e1; user-select: text; overflow-y: auto; flex: 1; min-height: 0;">
-        正在载入文献...
-      </div>
-
-      <!-- 视图 2：PDF 视口容器 (包含章节目录与连续滚动阅读区) -->
+      <!-- 两种文献视图共用批注列表 -->
       <div id="pdf-view-wrapper" style="display: none; flex: 1; min-height: 0; position: relative; gap: 8px;">
         <!-- 左侧章节大纲导航抽屉 -->
         <aside id="pdf-outline-panel" class="pdf-outline-panel" style="display: none; width: 230px; min-width: 190px; max-width: 300px; background: rgba(15, 23, 42, 0.95); border: 1px solid var(--border-color); border-radius: 6px; flex-direction: column; overflow: hidden; font-size: 12px; z-index: 40; flex-shrink: 0;">
@@ -235,6 +236,10 @@
             <button id="btn-ann-jump-next" class="btn btn-xs" title="定位到下一条批注">⏭️ 轮转定位</button>
           </div>
         </aside>
+
+        <div id="paper-content" style="font-size: 12.5px; line-height: 1.6; color: #cbd5e1; user-select: text; overflow-y: auto; flex: 1; min-height: 0;">
+          正在载入文献...
+        </div>
 
         <!-- 右侧 PDF 原生连续垂直滚动视图 (支持公式/插图秒级渲染与高精度截框) -->
         <div id="pdf-view-container" style="flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; position: relative; background: #0b0f19; border-radius: 6px; border: 1px solid var(--border-color); text-align: center; padding: 14px 0; overflow-anchor: none;">
@@ -434,9 +439,9 @@ void eval(char *cmdline) {
               <span class="preset-flag">[国内]</span>
               <span class="preset-name">DeepSeek</span>
             </button>
-            <button type="button" class="btn-preset-provider" data-provider="localproxy" title="本地 Antigravity 代理：Gemini 3.8 / Claude 3.5 / GPT-4o">
+            <button type="button" class="btn-preset-provider" data-provider="localproxy" title="本地 OpenAI 兼容服务，请按实际地址和模型 ID 配置">
               <span class="preset-flag">[本地]</span>
-              <span class="preset-name">本地反代</span>
+              <span class="preset-name">本地服务</span>
             </button>
             <button type="button" class="btn-preset-provider" data-provider="custom_proxy" title="自定义中转 / 反代：支持各类 OpenAI 兼容第三方反代中转 API">
               <span class="preset-flag">[中转]</span>
@@ -506,12 +511,16 @@ void eval(char *cmdline) {
         <!-- 视觉多模态模型 (双引擎分发) -->
         <div style="margin-bottom: 14px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-            <label style="font-size: 12px; font-weight: 600; color: #94a3b8;">多模态视觉模型 (Vision Model · 截框公式/光路解析)</label>
+            <label for="cfg-vision-model-select" style="font-size: 12px; font-weight: 600; color: #94a3b8;">多模态视觉模型 (Vision Model · 截框公式/光路解析)</label>
             <span style="font-size: 10.5px; color: var(--text-secondary);" id="cfg-vision-badge">用于公式识别</span>
           </div>
           <select id="cfg-vision-model-select" class="inquiry-textarea" style="height: 40px; cursor: pointer; color: #818cf8; font-size: 12px;">
             <!-- 由 app.js 根据所选服务商动态渲染 -->
           </select>
+          <div id="cfg-custom-vision-model-box" hidden style="margin-top: 8px;">
+            <label for="cfg-custom-vision-model-input" style="display: block; margin-bottom: 4px; font-size: 12px; color: var(--text-secondary);">视觉模型 ID（留空沿用主模型，需支持图片输入）</label>
+            <input id="cfg-custom-vision-model-input" type="text" class="inquiry-textarea" style="height: 36px; font-size: 12px;" placeholder="例如 local-vision-v1">
+          </div>
         </div>
 
         <!-- 推理温度与高级设置 -->
@@ -663,6 +672,7 @@ void eval(char *cmdline) {
         <span class="ann-action-icon">📌</span>
         <span>入图</span>
       </button>
+      <button class="ann-action-btn" id="btn-ann-inquiry" title="围绕选中节点追问此概念">追问</button>
       <button class="ann-action-btn" id="btn-ann-copy" title="📋 复制划线内容">
         <span class="ann-action-icon">📋</span>
         <span>复制</span>

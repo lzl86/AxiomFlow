@@ -4,6 +4,7 @@
  * 逆向后序遍历 (Post-order DFS) 入边，将图结构编译为确定性上下文数据包。
  */
 import { walkUpAncestors } from './dag.js';
+import { isSlice, sliceLabel, sliceTranscription, withoutImageData } from './ocr.js';
 export { walkUpAncestors };
 
 /**
@@ -51,6 +52,7 @@ export function partitionContext(targetNodeId, nodes, edges) {
 
 // Editing a question marks it pending. Its previous answer belongs to the old question.
 function answerForContext(node) {
+  if (node.status === 'stale') return '(依据已变化，旧回答未纳入)';
   if (node.status === 'pending' || node.status === 'generating') return '(等待新解答)';
   return node.response || '(暂无结论)';
 }
@@ -72,13 +74,27 @@ export function compilePrompt(partition) {
   const sections = [];
 
   // 1. 文献素材块 (Materials)
-  if (materials.length > 0) {
+  const passages = materials.filter(m => !isSlice(m));
+  const slices = materials.filter(m => isSlice(m) && sliceTranscription(m));
+  if (passages.length > 0) {
     sections.push("### 【客观文献与证据素材 (Grounding Materials)】");
-    materials.forEach((m, idx) => {
+    passages.forEach((m, idx) => {
       const cite = m.citation ? ` (${m.citation})` : '';
       const label = m.annotation_ref ? '文献批注' : (m.title || m.id);
       const note = m.annotation_note ? `\n个人笔记（非原文）：${m.annotation_note}` : '';
       sections.push(`[Evidence #${idx + 1}: ${label}${cite}]\n${m.excerpt ?? m.content ?? ''}${note}`);
+    });
+    sections.push("---");
+  }
+
+  if (slices.length) {
+    sections.push("### 【图表转录与解读】\n以下文字可能包含识别或解释错误。请标明转录来源，勿当作文献原句或已核实的结果。");
+    slices.forEach((m, idx) => {
+      const source = m.ocrSource;
+      const page = source?.doc_name ? source.doc_name + ' P.' + source.target_page : '';
+      const defaultCitation = source && `${source.doc_name} (P.${source.target_page} 视觉切片)`;
+      const cite = m.citation === defaultCitation ? page : [page, m.citation].filter(Boolean).join(' · ');
+      sections.push(`[OCR #${idx + 1} · ${sliceLabel(m)} · ${cite || '未记录出处'}]\n${sliceTranscription(m)}`);
     });
     sections.push("---");
   }
@@ -145,7 +161,7 @@ export function compilePrompt(partition) {
 请聚焦当前问题，说明关键步骤和因果关系。若涉及并发或信号，分析可能的执行顺序及竞态条件。若提供了源码、寄存器、反汇编或栈帧记录，请用具体内容核对推断，明确区分观测结果与假设。`);
   } else if (quote) {
     sections.push("【解答要求】：结合所标出的原文和出处解答，区分文献陈述与个人笔记，证据不足时说明缺失内容。");
-  } else if (materials.length > 0) {
+  } else if (passages.length > 0) {
     sections.push("【解答要求】：引用具体文献片段时标明对应的 Evidence 编号及已提供的出处。区分原文、推论和未确定的信息，证据不足时说明缺失内容，不要虚构页码。");
   } else if (chainTurns.length > 0 || references.length > 0) {
     sections.push("【解答要求】：请结合上述上下文，通俗直观、深入浅出地解释该概念的核心定义、主要内涵与实际应用。请用通顺生动的语言帮助读者快速建立直观认知，无需堆砌复杂的底层数学公式与繁复的微观机理推导。");
@@ -153,7 +169,7 @@ export function compilePrompt(partition) {
     sections.push("【解答要求】：请用清晰通俗、直观易懂的语言系统解释该课题的核心概念、基本原理与典型应用场景，重点在于帮助读者建立透彻直观的理解，无需展开复杂的底层物理机理与长篇数学公式推导。");
   }
 
-  const fullText = sections.join("\n\n");
+  const fullText = withoutImageData(sections.join("\n\n"));
   // 简易 Token 预估（汉字约 1.5 token，英文约 0.75 token）
   const estimatedTokens = Math.round(fullText.length * 1.1);
 

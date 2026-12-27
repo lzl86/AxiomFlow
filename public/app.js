@@ -1,8 +1,10 @@
 import { PdfPages } from './pdf_pages.js';
+import { markdownQuote, renderMarkdownAnnotations } from './markdown_annotations.js';
 import { GraphSession, requestJson } from './workspace.js';
 import { partitionContext, compilePrompt } from './context_compiler.js';
 import { calculateSugiyamaLayout } from './sugiyama_layout.js';
 import { renderSafeMarkdown } from './markdown.js';
+import { editSlice, isManual, isSlice, materialText, setTranscription, sliceImage, sliceLabel, withoutImageData } from './ocr.js';
 import { buildDag, DagError, planConnection, focusedNodeIds } from './dag.js';
 
 // 全局数据状态
@@ -16,15 +18,15 @@ let switching = false;
 const generating = new Set();
 const generationKey = id => JSON.stringify([currentSessionId, id]);
 let currentConfig = {
-  api_base: "http://127.0.0.1:8046/v1",
+  api_base: "http://127.0.0.1:8045/v1",
   configured_bases: [],
-  model: "deepseek-ai/DeepSeek-V4-Pro",
-  vision_model: "Qwen/Qwen2.5-VL-72B-Instruct",
+  model: "local-model",
+  vision_model: "",
   temperature: 0.3
 };
 
 function formatModelStatusText(conf) {
-  const model = conf.model || 'deepseek-ai/DeepSeek-V4-Pro';
+  const model = conf.model || 'local-model';
   const shortModel = model.includes('/') ? model.split('/').pop() : model;
   const vision = conf.vision_model;
   if (vision) {
@@ -140,9 +142,25 @@ async function init() {
   await loadConfig();
   const sessions = await requestJson('/api/sessions');
   sessionsList = sessions.sessions;
-  activateWorkspace(await GraphSession.open(sessions.activeId, acceptWorkspaceUpdate));
+  let targetId = sessions.activeId;
+  const unavailable = sessionsList.find(s => s.id === targetId)?.unavailable;
+  if (unavailable) {
+    const fallback = sessionsList.find(s => !s.unavailable);
+    if (!fallback) throw new Error('课题文件暂时均不可读，请检查课题目录或新建课题。');
+    await requestJson('/api/sessions/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: fallback.id })
+    });
+    targetId = fallback.id;
+  }
+  activateWorkspace(await GraphSession.open(targetId, acceptWorkspaceUpdate));
+  if (unavailable) showToastNotification('原课题暂时无法载入，已保留文件并打开另一个可读课题。');
   renderNodes();
-  requestAnimationFrame(() => renderEdges());
+  requestAnimationFrame(() => {
+    if (graph.nodes.length > 1) fitView();
+    else renderEdges();
+  });
   startVersionPolling();
   await initDocumentSystem();
 }
@@ -231,13 +249,13 @@ function activateWorkspace(next) {
   updateContextInspector();
 }
 
-function acceptWorkspaceUpdate(session) {
+function acceptWorkspaceUpdate(session, { invalidated = false } = {}) {
   if (session !== workspace) return;
   const oldIds = new Set(graph.nodes.map(n => n.id));
   const previousDoc = graph.activeDoc?.url;
   graph = session.graph;
   // Snapshots containing old server responses cannot safely be replayed.
-  graphHistory.length = 0;
+  if (!invalidated) graphHistory.length = 0;
   if (!graph.nodes.some(n => n.id === selectedNodeId)) selectedNodeId = null;
   renderNodes();
   requestAnimationFrame(() => renderEdges());
@@ -272,14 +290,7 @@ function showSaveError(message) {
     fork.onclick = () => recoverWorkspace(true);
     discard.onclick = () => recoverWorkspace(false);
     retry.onclick = () => saveGraph();
-    download.onclick = () => {
-      const file = new Blob([JSON.stringify(graph, null, 2)], { type: 'application/json' });
-      const link = document.createElement('a');
-      link.download = `${currentSessionId}-backup.json`;
-      link.href = URL.createObjectURL(file);
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    };
+    download.onclick = downloadSession;
     document.body.appendChild(banner);
   }
   banner.querySelector('span').textContent = `未保存 · ${message}`;
@@ -392,6 +403,63 @@ function screenToWorld(clientX, clientY) {
 const nodeElements = new Map();
 const edgePaths = new Map();
 
+const tracerDefaults = {
+  socket_lifecycle: {
+    title: '并发套接字生命周期单步器 (CS:APP 第 11 章)',
+    question: '探索多进程并发服务器下描述符拷贝、引用计数(refcnt)与四次挥手触发机理'
+  },
+  cache_direct_mapped: {
+    title: '直接映射 Cache 命中与缺失单步推演 (CS:APP 第 6 章)',
+    question: '探索 8-bit 地址总线下 Tag/Set Index/Offset 硬件拆分与冲突缺失/颠簸机理'
+  }
+};
+
+// Reuse one running instance when the graph redraws or the card is enlarged.
+const tracerCards = new Map();
+let fullscreenTracer = null;
+
+function releaseTracer(id, entry) {
+  if (fullscreenTracer === entry) closeCardModal();
+  entry.unmount?.();
+  tracerCards.delete(id);
+}
+
+function attachTracer(node, slot) {
+  const name = node.tracer || 'socket_lifecycle';
+  const signature = JSON.stringify([name, node.params]);
+  let entry = tracerCards.get(node.id);
+  if (entry && (entry.session !== workspace || entry.signature !== signature)) {
+    releaseTracer(node.id, entry);
+    entry = null;
+  }
+  if (!entry) {
+    const host = document.createElement('div');
+    entry = { session: workspace, signature, host };
+    tracerCards.set(node.id, entry);
+    import(`/tracers/${name}.js`).then(mod => {
+      if (tracerCards.get(node.id) !== entry) return;
+      const unmount = mod.mountTracer(host, node.params || {});
+      if (typeof unmount === 'function') entry.unmount = unmount;
+      requestAnimationFrame(() => renderEdges());
+    }).catch(error => {
+      host.textContent = `沙盒模块加载失败: ${error.message}`;
+    });
+  }
+  entry.slot = slot;
+  if (fullscreenTracer !== entry) slot.appendChild(entry.host);
+}
+
+function closeCardModal() {
+  document.getElementById('card-modal').style.display = 'none';
+  if (!fullscreenTracer) return;
+  const { host, slot, unmount } = fullscreenTracer;
+  unmount?.pause?.();
+  host.className = '';
+  slot.appendChild(host);
+  fullscreenTracer = null;
+  requestAnimationFrame(() => renderEdges());
+}
+
 function getPortCenter(nodeId, isOut) {
   const el = nodeElements.get(nodeId);
   if (!el) return { x: 0, y: 0 };
@@ -411,6 +479,9 @@ function renderNodes() {
     nodeElements.set(node.id, el);
     nodesContainer.appendChild(el);
   });
+  for (const [id, entry] of tracerCards) {
+    if (!entry.slot.isConnected) releaseTracer(id, entry);
+  }
 }
 
 function incomingCounts() {
@@ -445,6 +516,8 @@ function createNodeElement(node, incomingCount) {
   let statusBadge = '';
   if (isGenerating) {
     statusBadge = `<span style="color: #38bdf8; font-size: 11px;">推理中</span>`;
+  } else if (node.status === 'stale') {
+    statusBadge = '<span class="stale-answer" title="旧回答已从后续推演排除">依据已变</span>';
   } else if (node.status === 'pending') {
     statusBadge = `<span style="color: #f59e0b; font-size: 11px;">待生成</span>`;
   }
@@ -454,7 +527,8 @@ function createNodeElement(node, incomingCount) {
     : `上下文流入 (在此释放连线)`;
   const inPortClass = incomingCount > 0 ? 'port in has-incoming' : 'port in';
 
-  const anchor = node.source_anchor || node.annotation_ref;
+  const anchor = node.source_anchor || node.annotation_ref || node.ocrSource;
+  if (isSlice(node)) kindNames.material = '图表切片';
   const anchorBadgeHtml = anchor?.doc_name
     ? '<button type="button" class="node-source-anchor-badge"></button>' : '';
 
@@ -475,11 +549,9 @@ function createNodeElement(node, incomingCount) {
     </div>
     <div class="node-content">
       ${node.kind === 'material' 
-        ? `${node.imageUrl ? `<div style="margin-bottom: 8px; text-align: center; background: #ffffff; padding: 4px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.2); box-shadow: 0 2px 8px rgba(0,0,0,0.5);"><img src="${node.imageUrl}" style="max-width: 100%; max-height: 180px; object-fit: contain; display: block; margin: 0 auto;" alt="原版公式切片"></div>` : ''}
-           ${node.ocrStatus === 'pending' ? `<div style="font-size: 11px; color: #38bdf8; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(56, 189, 248, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(56, 189, 248, 0.4);"><span>正在反编译公式...</span><button type="button" data-retry-ocr class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.5);" title="若时间过长可点击重试">重试</button></div>` : ''}
-           ${node.ocrStatus === 'failed' ? `<div style="font-size: 11px; color: #f87171; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(239, 68, 68, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(239, 68, 68, 0.4);"><span>反编译未完成</span><button type="button" data-retry-ocr class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5);">重新解析</button></div>` : ''}
+        ? `${isSlice(node) ? renderSlice(node) : ''}
            ${anchorBadgeHtml}
-           <blockquote>${renderMarkdown(node.excerpt ?? node.content ?? '')}</blockquote>
+           <blockquote>${renderMarkdown(materialText(node))}</blockquote>
            ${node.annotation_note ? `<div>个人笔记 · ${escapeHtml(node.annotation_note)}</div>` : ''}
            ${node.citation ? `<div class="citation-chip">出处: ${escapeHtml(node.citation)}</div>` : ''}`
         : node.kind === 'source_code'
@@ -488,7 +560,7 @@ function createNodeElement(node, incomingCount) {
                <span class="code-lang-tag">${escapeHtml((node.language || 'c').toUpperCase())}</span>
                <button class="code-copy-btn" type="button" data-copy-snippet>复制</button>
              </div>
-             <pre class="code-pre" style="max-height: 180px;">${highlightCode(node.code || node.content || '', node.language || 'c')}</pre>
+             <pre class="code-pre" style="max-height: 180px;"><code>${highlightCode(sourceText(node), node.language || 'c')}</code></pre>
            </div>
            ${node.citation ? `<div class="citation-chip">出处: ${escapeHtml(node.citation)}</div>` : ''}`
         : node.kind === 'hardware_probe'
@@ -510,7 +582,7 @@ function createNodeElement(node, incomingCount) {
       }
     </div>
     <div class="node-footer">
-      <span>${node.kind === 'material' ? '客观事实锚点' : (node.kind === 'source_code' ? '源码公理锚点' : (node.kind === 'hardware_probe' ? '硬件物理快照' : (node.kind === 'tracer' ? '可探索微观沙盒' : '模型思考单元')))}</span>
+      <span>${node.kind === 'material' ? (isSlice(node) ? '请对照原图核验' : '客观事实锚点') : (node.kind === 'source_code' ? '源码公理锚点' : (node.kind === 'hardware_probe' ? '硬件物理快照' : (node.kind === 'tracer' ? '可探索微观沙盒' : '模型思考单元')))}</span>
       <div style="font-size: 10.5px; color: #64748b;">双击全屏</div>
       <div class="node-resize-handle" title="拖拽调整卡片宽度"></div>
     </div>
@@ -621,24 +693,7 @@ function createNodeElement(node, incomingCount) {
     e.stopPropagation();
   });
 
-  if (node.kind === 'tracer') {
-    setTimeout(() => {
-      const tracerHost = div.querySelector('.tracer-container');
-      if (tracerHost) {
-        const tracerName = node.tracer || 'socket_lifecycle';
-        import(`/tracers/${tracerName}.js?t=${Date.now()}`)
-          .then(mod => {
-            if (mod && typeof mod.mountTracer === 'function') {
-              mod.mountTracer(tracerHost, node.params || {});
-            }
-          })
-          .catch(err => {
-            console.error(`Failed to load tracer: ${tracerName}`, err);
-            tracerHost.innerHTML = `<div style="padding: 12px; color: #ef4444; font-size: 12px;">沙盒模块加载失败: ${escapeHtml(err.message)}</div>`;
-          });
-      }
-    }, 0);
-  }
+  if (node.kind === 'tracer') attachTracer(node, div.querySelector('.tracer-container'));
 
   return div;
 }
@@ -915,6 +970,20 @@ function showDagError(error, container = null) {
   container.appendChild(button);
 }
 
+function answerHistory(node) {
+  if (!node.response) return '';
+  const record = node.generation;
+  const stamp = record && typeof record.model === 'string' && Number.isFinite(record.timestamp)
+    ? `${escapeHtml(record.model)} · ${new Date(record.timestamp).toLocaleString()}`
+    : '历史回答，未记录生成模型和时间';
+  const counts = Number.isFinite(record?.userCharacters) && Number.isFinite(record?.systemCharacters)
+    ? `<div>上次发送的用户消息 ${record.userCharacters} 字符，系统指令 ${record.systemCharacters} 字符</div>`
+    : '';
+  const warning = ['stale', 'pending'].includes(node.status)
+    ? '<strong class="stale-answer">问题或依据已经变化。下游推演将跳过这条旧回答，请重新生成。</strong>' : '';
+  return `<div class="answer-history">${warning}<div>${stamp}</div>${counts}</div>`;
+}
+
 // 更新上下文审查器面板
 function updateContextInspector() {
   const node = graph.nodes.find(n => n.id === selectedNodeId);
@@ -948,8 +1017,9 @@ function updateContextInspector() {
 
       ${node.kind === 'material' ? `
         <div style="margin-bottom: 10px;">
-          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">文献证据正文：</label>
-          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="在此输入文献证据片段...">${escapeHtml(node.excerpt ?? node.content ?? '')}</textarea>
+          <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">${isSlice(node) ? '切片转录与解读（请对照截图核验）' : '文献证据正文'}</label>
+          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="${isSlice(node) ? '可手动输入转录，重试不会覆盖手工编辑' : '在此输入文献证据片段...'}">${escapeHtml(materialText(node))}</textarea>
+          ${isSlice(node) ? '<div id="ocr-draft"></div>' : ''}
         </div>
         <div>
           <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">文献出处标签：</label>
@@ -970,7 +1040,7 @@ function updateContextInspector() {
         </div>
         <div style="margin-bottom: 10px;">
           <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">源码正文：</label>
-          <textarea id="node-edit-code" class="inquiry-textarea" rows="7" style="font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 11.5px; white-space: pre; line-height: 1.45;" placeholder="输入或修改源码...">${escapeHtml(node.code || node.content || '')}</textarea>
+          <textarea id="node-edit-code" class="inquiry-textarea" rows="7" style="font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 11.5px; white-space: pre; line-height: 1.45;" placeholder="输入或修改源码..."></textarea>
         </div>
         <div>
           <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">源码出处标签：</label>
@@ -1039,16 +1109,17 @@ function updateContextInspector() {
         追问特定概念 / 展开新分支节点
       </button>
 
-      ${node.imageUrl ? `
+      ${isSlice(node) && sliceImage(node) ? `
       <button id="btn-re-ocr" class="btn btn-secondary" style="justify-content: center; background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.4); color: #fde68a; padding: 8px; font-size: 12.5px;" title="重新请求视觉模型解析截取图中的 LaTeX 公式与变量">
-        反编译提取原图中的 LaTeX 公式与释义
+        重新识别截图（保留手工编辑）
       </button>
       ` : ''}
     </div>
 
     <div style="background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; font-size: 11.5px; line-height: 1.45; color: var(--text-primary);">
       <span style="color: #38bdf8; font-weight: 600;">上下文范围</span>
-      只纳入能沿连线到达当前节点的上游内容。已有回答中的引用文字仍会保留。
+      下方预览只含画布上游内容和当前问题。服务端会另加系统指令及当前节点绑定的文献原文。
+      ${answerHistory(node)}
     </div>
 
     ${node.annotation_ref || node.id.startsWith('n_ann_') ? `
@@ -1068,8 +1139,8 @@ function updateContextInspector() {
     <!-- 精准 Prompt 折叠查看区（小巧精悍，不挤占界面） -->
     <details open style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px;">
       <summary style="font-size: 12px; font-weight: 600; color: var(--text-secondary); cursor: pointer; display: flex; justify-content: space-between; align-items: center;">
-        <span>接收的精准 Prompt 预估 (<span id="prompt-token-count">${compiled.estimatedTokens} tokens</span>)</span>
-        <button id="btn-copy-prompt" class="btn" style="padding: 2px 8px; font-size: 10.5px;">复制纯净输入</button>
+        <span>画布提示词（估算 <span id="prompt-token-count">${compiled.estimatedTokens} tokens</span>）</span>
+        <button id="btn-copy-prompt" class="btn" style="padding: 2px 8px; font-size: 10.5px;">复制画布提示词</button>
       </summary>
       <div class="prompt-preview-box" style="margin-top: 8px; max-height: 150px;">${escapeHtml(compiled.fullText)}</div>
     </details>
@@ -1092,12 +1163,13 @@ function updateContextInspector() {
   // 源码代码实时编辑联动
   const codeInput = document.getElementById('node-edit-code');
   if (codeInput) {
+    codeInput.value = sourceText(node);
     codeInput.oninput = (e) => {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.code = e.target.value;
-        const pre = nodeElements.get(node.id)?.querySelector('.code-pre');
-        if (pre) pre.innerHTML = highlightCode(liveNode.code || '', liveNode.language || 'c');
+        const pre = nodeElements.get(node.id)?.querySelector('.code-pre code');
+        if (pre) pre.innerHTML = highlightCode(sourceText(liveNode), liveNode.language || 'c');
       }
       debouncedSave();
     };
@@ -1112,8 +1184,8 @@ function updateContextInspector() {
         liveNode.language = e.target.value;
         const tag = nodeElements.get(node.id)?.querySelector('.code-lang-tag');
         if (tag) tag.innerText = (liveNode.language || 'c').toUpperCase();
-        const pre = nodeElements.get(node.id)?.querySelector('.code-pre');
-        if (pre) pre.innerHTML = highlightCode(liveNode.code || '', liveNode.language || 'c');
+        const pre = nodeElements.get(node.id)?.querySelector('.code-pre code');
+        if (pre) pre.innerHTML = highlightCode(sourceText(liveNode), liveNode.language || 'c');
       }
       debouncedSave();
     };
@@ -1149,15 +1221,14 @@ function updateContextInspector() {
     tracerInput.onchange = (e) => {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
-        liveNode.tracer = e.target.value.trim();
-        if (liveNode.tracer === 'cache_direct_mapped') {
-          liveNode.title = '直接映射 Cache 命中与缺失单步推演 (CS:APP 第 6 章)';
-          liveNode.question = '探索 8-bit 地址总线下 Tag/Set Index/Offset 硬件拆分与冲突缺失/颠簸机理';
-        } else if (liveNode.tracer === 'socket_lifecycle') {
-          liveNode.title = '并发套接字生命周期单步器 (CS:APP 第 11 章)';
-          liveNode.question = '探索多进程并发服务器下描述符拷贝、引用计数(refcnt)与四次挥手触发机理';
+        const previous = tracerDefaults[liveNode.tracer || 'socket_lifecycle'];
+        liveNode.tracer = e.target.value;
+        const defaults = tracerDefaults[liveNode.tracer];
+        for (const field of ['title', 'question']) {
+          if (liveNode[field] === previous?.[field]) liveNode[field] = defaults[field];
         }
         renderNodes();
+        updateContextInspector();
         debouncedSave();
       }
     };
@@ -1193,7 +1264,17 @@ function updateContextInspector() {
     excerptInput.oninput = (e) => {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
-        liveNode.excerpt = e.target.value;
+        if (isSlice(liveNode)) {
+          const labelChanged = liveNode.ocrStatus !== 'manual' ||
+            !!materialText(liveNode).trim() !== !!e.target.value.trim();
+          editSlice(liveNode, e.target.value);
+          if (labelChanged) {
+            renderNodes();
+            renderOcrDraft(liveNode);
+          }
+        } else {
+          liveNode.excerpt = e.target.value;
+        }
         const bq = nodeElements.get(node.id)?.querySelector('.node-content blockquote');
         if (bq) bq.innerHTML = renderMarkdown(liveNode.excerpt || '');
       }
@@ -1213,12 +1294,16 @@ function updateContextInspector() {
     };
   }
 
-  document.getElementById('btn-copy-prompt').onclick = (e) => {
+  document.getElementById('btn-copy-prompt').onclick = async (e) => {
     e.stopPropagation();
     const p = partitionContext(node.id, graph.nodes, graph.edges);
     const c = compilePrompt(p);
-    navigator.clipboard.writeText(c.fullText);
-    alert("已复制编译好的精准上下文！");
+    try {
+      await navigator.clipboard.writeText(c.fullText);
+      showToastNotification('已复制画布提示词');
+    } catch {
+      showToastNotification('剪贴板不可用，请选中预览文本手动复制');
+    }
   };
 
   document.getElementById('btn-trigger-generate').onclick = () => {
@@ -1230,6 +1315,7 @@ function updateContextInspector() {
   };
 
   const btnReOcr = document.getElementById('btn-re-ocr');
+  if (isSlice(node)) renderOcrDraft(node);
   if (btnReOcr) {
     btnReOcr.onclick = () => {
       retryOcrFormula(node.id);
@@ -1276,7 +1362,7 @@ async function generateAnswerForNode(node) {
     if (!await saveGraph(false) || workspace !== session) return;
     const latest = graph.nodes.find(n => n.id === node.id);
     if (!latest || compilePrompt(partitionContext(node.id, graph.nodes, graph.edges)).fullText !== promptText) {
-      updateStatus('上游内容已变化，请确认后重新生成。');
+      showToastNotification('上游内容已变化，请确认后重新生成。');
       return;
     }
     const res = await fetch('/api/generate', {
@@ -1313,7 +1399,7 @@ async function generateAnswerForNode(node) {
       api_base: currentConfig.api_base,
       model: currentConfig.model,
       diagnostics: [
-        "请检查本地 AxiomFlow 服务 (http://localhost:8765) 是否正常运行",
+        `请检查本地 AxiomFlow 服务 (${location.origin}) 是否正常运行`,
         "检查浏览器是否安装了阻止本地请求的网络插件"
       ]
     });
@@ -1332,7 +1418,8 @@ async function generateAnswerForNode(node) {
 
 // 提取节点文本中的关键学术概念
 function extractConceptsFromNode(node) {
-  const fullText = `${node.title || ''} ${node.question || ''} ${node.response || ''} ${node.excerpt || ''}`;
+  const answer = ['stale', 'pending'].includes(node.status) ? '' : node.response;
+  const fullText = `${node.title || ''} ${node.question || ''} ${answer || ''} ${materialText(node)}`;
   const concepts = new Set();
 
   const quoteRegex = /[“"”'‘']([^“”"'\n]{2,20})[”"’']|[【《]([^【】《》\n]{2,20})[】》]/g;
@@ -1500,6 +1587,7 @@ async function submitConceptInquiry() {
 let lastSavedPdfScrollTop = null;
 
 function openDrawer(tab) {
+  if (activeTab === 'reader' && breakpointSaveTimer) rememberReadingPosition();
   if (activeTab === 'reader' && currentPdfDoc) {
     lastSavedPdfScrollTop = document.getElementById('pdf-view-container').scrollTop;
   }
@@ -1512,19 +1600,15 @@ function openDrawer(tab) {
   }
 
   if (tab === 'reader') {
-    if (!drawer.style.width || drawer.style.width === '420px') {
-      drawer.style.width = '50vw';
-    }
-    const btnHalf = document.getElementById('btn-drawer-half');
-    const btnCompact = document.getElementById('btn-drawer-compact');
-    const btnWide = document.getElementById('btn-drawer-wide');
-    if (btnHalf) btnHalf.classList.add('active');
-    if (btnCompact) btnCompact.classList.remove('active');
-    if (btnWide) btnWide.classList.remove('active');
-    
+    if (!graph.activeDoc?.url && materialsCatalog.length) restoreSessionActiveDoc();
     const current = reader;
     requestAnimationFrame(() => {
-      if (reader !== current || !currentPdfDoc || !pdfPages) return;
+      if (reader !== current || activeTab !== 'reader') return;
+      if (currentDocMode === 'markdown') {
+        document.getElementById('paper-content').scrollTop = graph.activeDoc?.scrollTop || 0;
+        return;
+      }
+      if (!currentPdfDoc || !pdfPages) return;
       const scroller = document.getElementById('pdf-view-container');
       const top = lastSavedPdfScrollTop ?? graph.activeDoc?.scrollTop;
       if (top != null) scroller.scrollTop = top;
@@ -1539,6 +1623,7 @@ function openDrawer(tab) {
 }
 
 function closeDrawer() {
+  if (activeTab === 'reader' && breakpointSaveTimer) rememberReadingPosition();
   const pdfViewContainer = document.getElementById('pdf-view-container');
   if (pdfViewContainer && currentDocMode === 'pdf' && activeTab === 'reader') {
     lastSavedPdfScrollTop = pdfViewContainer.scrollTop;
@@ -1597,6 +1682,7 @@ async function initDocumentSystem() {
       handlePdfTextSelection(e);
     };
     mdContainer.onscroll = () => {
+      if (currentDocMode !== 'markdown') return;
       saveReadingBreakpoint();
       updateReadingProgressBar(mdContainer);
     };
@@ -1610,6 +1696,7 @@ async function initDocumentSystem() {
       handlePdfTextSelection(e);
     };
     pdfViewContainer.addEventListener('scroll', () => {
+      if (currentDocMode !== 'pdf') return;
       saveReadingBreakpoint();
       updateReadingProgressBar(pdfViewContainer);
     }, { passive: true });
@@ -1741,12 +1828,15 @@ async function restoreSessionActiveDoc() {
       await loadMarkdownDocument(activeDoc.url, activeDoc.title || activeDoc.name, activeDoc);
     }
   } else {
-    // 寻找默认示例文献或首个文献
-    const defaultItem = materialsCatalog.find(m => m.name.includes('王京凡') || m.type === 'pdf') || materialsCatalog[0];
-    if (defaultItem) {
+    // Browsing the session list must not attach a document or change the revision.
+    const visible = activeTab === 'reader' && drawer.classList.contains('open');
+    const defaultItem = materialsCatalog.find(m => m.type === 'pdf') || materialsCatalog[0];
+    if (visible && defaultItem) {
       await switchActiveDocument(defaultItem, false);
     } else {
-      await loadMarkdownDocument('/materials/sample_paper.md', '文献原文：Lost in the Middle');
+      startReading('markdown', '未选择文献');
+      isRestoringBreakpoint = false;
+      document.getElementById('paper-content').textContent = '上传 PDF 或文本文件，即可在这里阅读和批注。';
     }
   }
   updateReaderAnnotationCount();
@@ -1805,7 +1895,9 @@ function rememberReadingPosition() {
     doc.zoomRatio = zoomRatio;
     delete doc.userScale;
   } else if (currentDocMode === 'markdown') {
-    doc.scrollTop = document.getElementById('paper-content').scrollTop;
+    const container = document.getElementById('paper-content');
+    if (!container.clientWidth) return;
+    doc.scrollTop = container.scrollTop;
   } else return;
   doc.drawerWidth = drawer.style.width;
   debouncedSave();
@@ -1819,6 +1911,7 @@ function saveReadingBreakpoint() {
 
 function startReading(mode, title) {
   clearTimeout(breakpointSaveTimer);
+  breakpointSaveTimer = null;
   clearTimeout(resumeBannerTimer);
   clearTimeout(resizePdfTimer);
   document.getElementById('reader-resume-banner').style.display = 'none';
@@ -1837,7 +1930,17 @@ function startReading(mode, title) {
   lastSavedPdfScrollTop = null;
   isRestoringBreakpoint = true;
   currentDocTitle = title;
+  applyDrawerWidth(graph.activeDoc?.drawerWidth || '50vw');
   switchDocMode(mode);
+  currentAnnFilter = 'all';
+  currentAnnSearchQuery = '';
+  currentAnnJumpIndex = -1;
+  document.getElementById('ann-search-input').value = '';
+  document.querySelectorAll('.ann-filter-pill').forEach(pill => {
+    pill.classList.toggle('active', pill.dataset.filter === 'all');
+  });
+  document.getElementById('reader-progress-line').style.width = '0%';
+  updateReaderAnnotationCount();
   document.getElementById('pdf-outline-tree').replaceChildren();
   document.getElementById('paper-content').replaceChildren();
   return reader;
@@ -1845,19 +1948,12 @@ function startReading(mode, title) {
 
 function switchDocMode(mode) {
   currentDocMode = mode;
-  const mdContainer = document.getElementById('paper-content');
-  const pdfWrapper = document.getElementById('pdf-view-wrapper');
-  const pdfToolbar = document.getElementById('pdf-toolbar');
-
-  if (mode === 'pdf') {
-    if (mdContainer) mdContainer.style.display = 'none';
-    if (pdfWrapper) pdfWrapper.style.display = 'flex';
-    if (pdfToolbar) pdfToolbar.style.display = 'flex';
-  } else {
-    if (mdContainer) mdContainer.style.display = 'block';
-    if (pdfWrapper) pdfWrapper.style.display = 'none';
-    if (pdfToolbar) pdfToolbar.style.display = 'none';
-  }
+  const pdf = mode === 'pdf';
+  document.getElementById('pdf-view-wrapper').style.display = 'flex';
+  document.getElementById('paper-content').style.display = pdf ? 'none' : 'block';
+  document.getElementById('pdf-view-container').style.display = pdf ? 'block' : 'none';
+  document.getElementById('pdf-toolbar').style.display = pdf ? 'flex' : 'none';
+  if (!pdf) document.getElementById('btn-close-outline').click();
 }
 
 async function loadMarkdownDocument(url, docTitle, savedState = null) {
@@ -1885,7 +1981,6 @@ async function loadPdfDocument(source, docTitle, savedState = null) {
   const current = startReading('pdf', docTitle);
   try {
     updateStatus(`正在载入 PDF: ${docTitle}`);
-    if (savedState?.drawerWidth) drawer.style.width = savedState.drawerWidth;
     // Abort the HTTP transfer before starting a PDF.js worker. Terminating a
     // worker while its URL request is pending can leave an unhandled rejection.
     const response = await fetch(source, { signal: current.controller.signal });
@@ -1972,11 +2067,7 @@ function assignOutlineEndPages(items, totalPages) {
 // 计算指定页码范围内的认知健康度指标 (Heatmap Health Score)
 function calculateChapterHealth(startPage, endPage) {
   if (!graph.annotations || graph.annotations.length === 0) return null;
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const anns = graph.annotations.filter(a => {
-    if (a.docUrl && currentDocUrl && a.docUrl !== currentDocUrl) return false;
-    return a.page >= startPage && a.page <= endPage;
-  });
+  const anns = documentAnnotations().filter(a => a.page >= startPage && a.page <= endPage);
   if (anns.length === 0) return null;
 
   const weights = { understood: 1.0, memorize: 1.0, inspired: 0.8, confused: 0.5, lost: 0.0 };
@@ -2013,9 +2104,9 @@ async function resolveOutlineDestinations(doc, items) {
       if (typeof dest === 'string') {
         dest = await doc.getDestination(dest);
       }
-      if (Array.isArray(dest) && dest[0]) {
-        const pageIndex = await doc.getPageIndex(dest[0]);
-        targetPage = pageIndex + 1;
+      if (Array.isArray(dest) && dest[0] != null) {
+        const pageIndex = Number.isInteger(dest[0]) ? dest[0] : await doc.getPageIndex(dest[0]);
+        if (pageIndex >= 0 && pageIndex < doc.numPages) targetPage = pageIndex + 1;
       }
     } catch (e) {
       // 容错忽略目标页解析异常
@@ -2121,8 +2212,8 @@ function renderOutlineTree(outlineItems) {
 function renderFallbackOutline(numPages) {
   const treeContainer = document.getElementById('pdf-outline-tree');
   if (!treeContainer) return;
-  const blocks = Array.from({ length: Math.min(10, Math.ceil(numPages / 10)) }, (_, i) => {
-    const p = i === 0 ? 1 : i * 10;
+  const blocks = Array.from({ length: Math.ceil(numPages / 10) }, (_, i) => {
+    const p = i * 10 + 1;
     const endP = Math.min(numPages, p + 9);
     const health = calculateChapterHealth(p, endP);
     let dotHtml = '';
@@ -2379,7 +2470,7 @@ window.openNeighborhoodInquiry = openNeighborhoodInquiry;
 window.jumpToNodeSourceAnchor = async function(nodeId, event) {
   if (event) event.stopPropagation();
   const node = graph.nodes.find(n => n.id === nodeId);
-  const sa = node?.source_anchor || node?.annotation_ref;
+  const sa = node?.source_anchor || node?.annotation_ref || node?.ocrSource;
   if (!sa) return;
 
   const docItem = materialsCatalog.find(m => m.name === sa.doc_name);
@@ -2391,6 +2482,15 @@ window.jumpToNodeSourceAnchor = async function(nodeId, event) {
   openDrawer('reader');
   if (graph.activeDoc?.name !== docItem.name) {
     await switchActiveDocument(docItem, true);
+  }
+  if (workspace !== sourceWorkspace || graph.activeDoc?.name !== docItem.name) return;
+  const annotation = sa.id && documentAnnotations().find(ann => ann.id === sa.id);
+  if (annotation) {
+    const current = reader;
+    requestAnimationFrame(() => {
+      if (reader === current && activeTab === 'reader') jumpToAnnotation(annotation);
+    });
+    return;
   }
   if (docItem.type !== 'pdf') return;
 
@@ -2404,7 +2504,8 @@ window.jumpToNodeSourceAnchor = async function(nodeId, event) {
 // 点击目录大纲平滑跳转并光效高亮目标页
 function jumpToOutlinePage(pageNum) {
   if (!currentPdfDoc) return;
-  scrollToPage(pageNum, true);
+  closeReaderOverlay();
+  scrollToPage(pageNum, false);
 
   setTimeout(() => {
     const slot = document.getElementById(`pdf-slot-${pageNum}`);
@@ -2479,7 +2580,9 @@ function scrollToPage(num, smooth = true) {
   if (slot) {
     const view = pdfPages.scroller;
     const top = view.scrollTop + slot.getBoundingClientRect().top - view.getBoundingClientRect().top;
-    view.scrollTo({ top, behavior: smooth ? 'smooth' : 'instant' });
+    // A pending panel resize remounts the slots, cutting off smooth scrolling.
+    const resizing = Math.abs(view.clientWidth - pdfPages.width) >= 2;
+    view.scrollTo({ top, behavior: smooth && !resizing ? 'smooth' : 'instant' });
   }
 }
 
@@ -2556,6 +2659,7 @@ function setupPdfControls() {
       outlinePanel.style.display = isVisible ? 'none' : 'flex';
       btnToggleOutline.classList.toggle('active', !isVisible);
       if (!isVisible) {
+        document.getElementById('btn-close-ann-panel').click();
         refreshOutlineHeatmap();
       }
     };
@@ -2569,6 +2673,14 @@ function setupPdfControls() {
   }
 }
 
+function applyDrawerWidth(width) {
+  drawer.style.width = width;
+  const options = { compact: '420px', half: '50vw', wide: '70vw' };
+  for (const [name, value] of Object.entries(options)) {
+    document.getElementById('btn-drawer-' + name).classList.toggle('active', width === value);
+  }
+}
+
 // 抽屉分屏调宽器 (50%半屏 / 70%宽屏 / 紧凑 + 自由鼠标拖拽)
 function setupDrawerResizer() {
   const drawer = document.getElementById('drawer');
@@ -2578,29 +2690,22 @@ function setupDrawerResizer() {
   const btnWide = document.getElementById('btn-drawer-wide');
   if (!resizer || !drawer) return;
 
-  function updateSizeButtons(activeKey) {
-    if (btnCompact) btnCompact.classList.toggle('active', activeKey === 'compact');
-    if (btnHalf) btnHalf.classList.toggle('active', activeKey === 'half');
-    if (btnWide) btnWide.classList.toggle('active', activeKey === 'wide');
+  function setDrawerWidth(widthCss) {
+    applyDrawerWidth(widthCss);
+    if (graph.activeDoc) {
+      graph.activeDoc.drawerWidth = widthCss;
+      debouncedSave();
+    }
   }
 
-  function setDrawerWidth(widthCss, key) {
-    drawer.style.width = widthCss;
-    updateSizeButtons(key);
-  }
-
-  if (btnCompact) btnCompact.onclick = () => setDrawerWidth('420px', 'compact');
-  if (btnHalf) btnHalf.onclick = () => setDrawerWidth('50vw', 'half');
-  if (btnWide) btnWide.onclick = () => setDrawerWidth('70vw', 'wide');
+  if (btnCompact) btnCompact.onclick = () => setDrawerWidth('420px');
+  if (btnHalf) btnHalf.onclick = () => setDrawerWidth('50vw');
+  if (btnWide) btnWide.onclick = () => setDrawerWidth('70vw');
 
   // 双击手柄快速在 50% 半屏与紧凑宽度之间切换
   resizer.ondblclick = () => {
     const isHalf = drawer.style.width === '50vw' || !drawer.style.width;
-    if (isHalf) {
-      setDrawerWidth('420px', 'compact');
-    } else {
-      setDrawerWidth('50vw', 'half');
-    }
+    setDrawerWidth(isHalf ? '420px' : '50vw');
   };
 
   // 鼠标横向拖拽调节分屏比例
@@ -2615,13 +2720,13 @@ function setupDrawerResizer() {
       if (!isDragging) return;
       const newWidth = Math.max(380, Math.min(window.innerWidth * 0.85, window.innerWidth - ev.clientX));
       drawer.style.width = `${newWidth}px`;
-      updateSizeButtons(null);
     };
 
     const onMouseUp = () => {
       if (!isDragging) return;
       isDragging = false;
       drawer.classList.remove('resizing');
+      setDrawerWidth(drawer.style.width);
       resizer.classList.remove('active');
       document.removeEventListener('mousemove', onMouseMove);
       document.removeEventListener('mouseup', onMouseUp);
@@ -2652,24 +2757,21 @@ let currentAnnFilter = 'all';
 let currentAnnSearchQuery = '';
 let resumeBannerTimer = null;
 
+function documentAnnotations() {
+  const doc = graph.activeDoc;
+  // Some old notes have only a title or are associated with the session.
+  return (graph.annotations || []).filter(a => {
+    if (a.docUrl) return a.docUrl === doc?.url;
+    return !a.docTitle || a.docTitle === doc?.title || a.docTitle === doc?.name;
+  });
+}
+
 // 渲染单个页槽内的批注高亮与标记徽章
 function renderAnnotationsForSlot(slot, pageNum) {
-  if (!slot) return;
   const annLayer = slot.querySelector('.annotation-layer');
   if (!annLayer) return;
-
-  annLayer.innerHTML = '';
-  if (!graph.annotations || !Array.isArray(graph.annotations)) {
-    graph.annotations = [];
-  }
-
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const pageAnns = graph.annotations.filter(a => {
-    if (a.page !== pageNum) return false;
-    if (a.docUrl && currentDocUrl && a.docUrl !== currentDocUrl) return false;
-    return true;
-  });
-
+  annLayer.replaceChildren();
+  const pageAnns = documentAnnotations().filter(a => a.page === pageNum);
   pageAnns.forEach(ann => {
     const status = ann.status || 'confused';
     const rects = ann.rects || [];
@@ -2689,6 +2791,10 @@ function renderAnnotationsForSlot(slot, pageNum) {
         openNoteBubble(ann, hl);
       };
       annLayer.appendChild(hl);
+      if (reader.pendingAnnotationId === ann.id) {
+        delete reader.pendingAnnotationId;
+        flashAnnotation(hl);
+      }
     });
 
     // 渲染位于最后一行尾端的气泡便签指示徽章
@@ -2720,6 +2826,10 @@ function renderAnnotationsForSlot(slot, pageNum) {
 
 // 刷新指定页面的批注
 function renderAnnotationsForPage(pageNum) {
+  if (currentDocMode === 'markdown') {
+    renderMarkdownAnnotations(document.getElementById('paper-content'), documentAnnotations(), openNoteBubble);
+    return;
+  }
   const slot = document.getElementById(`pdf-slot-${pageNum}`);
   if (slot) {
     renderAnnotationsForSlot(slot, pageNum);
@@ -2728,6 +2838,13 @@ function renderAnnotationsForPage(pageNum) {
 
 // 刷新当前所有已渲染页面的批注
 function renderAllVisibleAnnotations() {
+  // A merged snapshot replaces note objects even if the document stays open.
+  if (currentActiveAnnotation) {
+    const latest = documentAnnotations().find(a => a.id === currentActiveAnnotation.id);
+    if (!latest) closeNoteBubble();
+    else if (latest !== currentActiveAnnotation) displayNote(latest);
+  }
+  if (currentDocMode === 'markdown') return renderAnnotationsForPage(1);
   if (!pdfPages) return;
   pdfPages.slots.forEach((item, pageNum) => {
     if (item.rendered && item.slot) {
@@ -2739,9 +2856,7 @@ function renderAllVisibleAnnotations() {
 
 // 更新文献阅读器工具栏及抽屉上的批注数量角标
 function updateReaderAnnotationCount() {
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const list = (graph.annotations || []).filter(a => !a.docUrl || !currentDocUrl || a.docUrl === currentDocUrl);
-  
+  const list = documentAnnotations();
   const countEl = document.getElementById('reader-ann-count');
   if (countEl) countEl.innerText = list.length;
 
@@ -2759,8 +2874,7 @@ function showResumeReadingBanner(pageNum) {
   const banner = document.getElementById('reader-resume-banner');
   if (!banner) return;
 
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const pageAnns = (graph.annotations || []).filter(a => (!a.docUrl || !currentDocUrl || a.docUrl === currentDocUrl) && a.page === pageNum);
+  const pageAnns = documentAnnotations().filter(a => a.page === pageNum);
   const annSuffix = pageAnns.length > 0 ? `（包含 ${pageAnns.length} 条批注）` : '';
 
   const textEl = document.getElementById('resume-banner-text');
@@ -2800,9 +2914,7 @@ function renderAnnotationsSidebar() {
   const totalBadge = document.getElementById('ann-panel-total-badge');
   if (!panel || !cardsList) return;
 
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const allAnns = (graph.annotations || []).filter(a => !a.docUrl || !currentDocUrl || a.docUrl === currentDocUrl);
-
+  const allAnns = documentAnnotations();
   if (totalBadge) totalBadge.innerText = allAnns.length;
 
   let filtered = allAnns;
@@ -2821,6 +2933,7 @@ function renderAnnotationsSidebar() {
 
   // 按页码升序排序；同页码按垂直坐标或创建时间排序
   filtered.sort((a, b) => {
+    if (currentDocMode === 'markdown') return (a.textStart || 0) - (b.textStart || 0);
     if (a.page !== b.page) return a.page - b.page;
     const yA = (a.rects && a.rects[0]) ? a.rects[0].y : 0;
     const yB = (b.rects && b.rects[0]) ? b.rects[0].y : 0;
@@ -2844,13 +2957,13 @@ function renderAnnotationsSidebar() {
     const meta = ANNOTATION_STATUS_META[ann.status] || ANNOTATION_STATUS_META.confused;
     const timeStr = ann.createdAt ? new Date(ann.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     return `
-      <div class="ann-card-item ann-border-${escapeHtml(ann.status || 'confused')}" data-ann-id="${escapeHtml(ann.id)}" data-page="${ann.page}">
+      <div class="ann-card-item ann-border-${escapeHtml(ann.status || 'confused')}" data-ann-id="${escapeHtml(ann.id)}" data-page="${Number(ann.page) || 1}">
         <div class="ann-card-header">
           <span class="ann-card-status-chip" style="color: ${meta.color};">
             <span>${meta.icon}</span>
             <span>${meta.label}</span>
           </span>
-          <span class="ann-card-page-badge">第 ${ann.page} 页</span>
+          <span class="ann-card-page-badge">${currentDocMode === 'markdown' ? '原文' : `第 ${Number(ann.page) || 1} 页`}</span>
         </div>
         <div class="ann-card-text" title="${escapeHtml(ann.text || '')}">“${escapeHtml(ann.text || '')}”</div>
         ${ann.note ? `<div class="ann-card-note" title="${escapeHtml(ann.note)}">💭 ${escapeHtml(ann.note)}</div>` : ''}
@@ -2866,30 +2979,11 @@ function renderAnnotationsSidebar() {
   }).join('');
 
   // 绑定卡片点击平滑定位与呼吸光效高亮
-  cardsList.querySelectorAll('.ann-card-item').forEach(card => {
+  cardsList.querySelectorAll('.ann-card-item').forEach((card, index) => {
     card.onclick = (e) => {
       if (e.target.closest('.ann-card-actions')) return;
-      const annId = card.dataset.annId;
-      const page = parseInt(card.dataset.page, 10);
-      scrollToPage(page, true);
-      setTimeout(() => {
-        const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${CSS.escape(annId)}"]`);
-        if (mark) {
-          mark.classList.add('flash-highlight');
-          setTimeout(() => mark.classList.remove('flash-highlight'), 1600);
-        }
-        const badge = document.querySelector(`.pdf-ann-badge[data-ann-id="${CSS.escape(annId)}"]`);
-        if (badge) {
-          badge.classList.add('flash-highlight');
-          setTimeout(() => badge.classList.remove('flash-highlight'), 1600);
-        }
-      }, 400);
-
-      const targetAnn = (graph.annotations || []).find(a => a.id === annId);
-      if (targetAnn) {
-        const meta = ANNOTATION_STATUS_META[targetAnn.status] || ANNOTATION_STATUS_META.confused;
-        updateStatus(`[${meta.icon} ${meta.label}] 已定位至第 ${page} 页批注: “${(targetAnn.text || '').slice(0, 16)}...”`);
-      }
+      currentAnnJumpIndex = index;
+      jumpToAnnotation(filtered[index]);
     };
   });
 
@@ -2922,41 +3016,38 @@ function renderAnnotationsSidebar() {
   });
 }
 
+function displayNote(ann) {
+  currentActiveAnnotation = ann;
+  document.getElementById('bubble-save-status').textContent = '';
+  document.getElementById('bubble-quote').textContent = `“${ann.text || ''}”`;
+  document.getElementById('bubble-page-info').textContent = currentDocMode === 'markdown' ? '原文' : `P.${ann.page || 1}`;
+  const noteInput = document.getElementById('bubble-note-input');
+  if (noteInput.value !== (ann.note || '')) noteInput.value = ann.note || '';
+  updateBubbleStatusUI(ann.status || 'confused');
+}
+
 // 打开批注便签气泡卡片 (Note Bubble)
 function openNoteBubble(ann, anchorEl) {
-  currentActiveAnnotation = ann;
+  displayNote(ann);
   const bubble = document.getElementById('reader-note-bubble');
-  if (!bubble) return;
-
-  const quoteEl = document.getElementById('bubble-quote');
-  if (quoteEl) quoteEl.innerText = `“${ann.text || ''}”`;
-
-  const pageBadge = document.getElementById('bubble-page-info');
-  if (pageBadge) pageBadge.innerText = `P.${ann.page || 1}`;
-
-  const noteInput = document.getElementById('bubble-note-input');
-  if (noteInput) noteInput.value = ann.note || '';
-
-  updateBubbleStatusUI(ann.status || 'confused');
-
   bubble.style.display = 'flex';
   const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : { left: window.innerWidth / 2, top: 120, width: 0, height: 0, bottom: 120 };
-  const bubbleWidth = Math.min(340, window.innerWidth - 32);
-  const bubbleHeight = 220;
+  const bubbleWidth = bubble.offsetWidth;
+  const bubbleHeight = bubble.offsetHeight;
 
   let left = anchorRect.left + anchorRect.width / 2 - bubbleWidth / 2;
   left = Math.max(16, Math.min(window.innerWidth - bubbleWidth - 16, left));
 
   let top = anchorRect.bottom + 8;
   if (top + bubbleHeight > window.innerHeight - 20) {
-    top = Math.max(16, anchorRect.top - bubbleHeight - 8);
+    top = Math.max(16, Math.min(window.innerHeight - bubbleHeight - 16, anchorRect.top - bubbleHeight - 8));
   }
 
   bubble.style.left = `${left}px`;
   bubble.style.top = `${top}px`;
 
   setTimeout(() => {
-    if (noteInput) noteInput.focus();
+    if (currentActiveAnnotation === ann) document.getElementById('bubble-note-input').focus();
   }, 40);
 }
 
@@ -2981,30 +3072,57 @@ function updateBubbleStatusUI(status) {
   });
 }
 
-// 在批注之间连续跳转与呼吸光效高亮
+function closeReaderOverlay() {
+  for (const panel of document.querySelectorAll('#pdf-view-wrapper > aside')) {
+    if (getComputedStyle(panel).position === 'absolute') panel.querySelector('button[id^="btn-close-"]').click();
+  }
+}
+
+function flashAnnotation(mark) {
+  mark.classList.add('flash-highlight');
+  setTimeout(() => mark.classList.remove('flash-highlight'), 1600);
+}
+
+function jumpToAnnotation(ann) {
+  closeReaderOverlay();
+  const id = CSS.escape(ann.id);
+  if (currentDocMode === 'markdown') {
+    const mark = document.querySelector(`.md-ann-highlight[data-ann-id="${id}"]`);
+    if (!mark) {
+      updateStatus('未找到唯一匹配的原文，可在便签中查看已保存的摘录。');
+      openNoteBubble(ann);
+      return;
+    }
+    mark.scrollIntoView({ block: 'center', behavior: 'instant' });
+    flashAnnotation(mark);
+  } else {
+    const page = ann.page || 1;
+    scrollToPage(page, false);
+    const slot = pdfPages?.slots.get(page)?.slot;
+    if (!slot) return;
+    const view = pdfPages.scroller;
+    const rect = ann.rects?.[0];
+    if (rect) {
+      const box = slot.getBoundingClientRect();
+      const viewport = view.getBoundingClientRect();
+      view.scrollTop += box.top - viewport.top + Math.max(0, rect.y * box.height - view.clientHeight / 2);
+      view.scrollLeft += box.left - viewport.left + rect.x * box.width - view.clientWidth / 2;
+    }
+    const mark = slot.querySelector(`.pdf-ann-highlight[data-ann-id="${id}"]`);
+    if (mark) flashAnnotation(mark);
+    else reader.pendingAnnotationId = ann.id;
+  }
+  updateStatus(`已定位至批注 “${(ann.text || '').slice(0, 32)}”`);
+}
+
+// Follow the same filter, search and document order as the visible list.
 function jumpToNextAnnotation() {
-  const currentDocUrl = graph.activeDoc ? graph.activeDoc.url : '';
-  const anns = (graph.annotations || []).filter(a => !a.docUrl || !currentDocUrl || a.docUrl === currentDocUrl);
-  if (anns.length === 0) {
-    updateStatus('💡 当前文献暂无学习批注，可在文字上划词选择添加！');
+  const cards = document.querySelectorAll('#ann-cards-list .ann-card-item');
+  if (!cards.length) {
+    updateStatus('暂无符合条件的批注。');
     return;
   }
-
-  currentAnnJumpIndex = (currentAnnJumpIndex + 1) % anns.length;
-  const targetAnn = anns[currentAnnJumpIndex];
-
-  if (currentDocMode === 'pdf') {
-    scrollToPage(targetAnn.page, true);
-    setTimeout(() => {
-      const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${CSS.escape(targetAnn.id)}"]`);
-      if (mark) {
-        mark.classList.add('flash-highlight');
-        setTimeout(() => mark.classList.remove('flash-highlight'), 1600);
-      }
-    }, 450);
-  }
-  const meta = ANNOTATION_STATUS_META[targetAnn.status] || ANNOTATION_STATUS_META.confused;
-  updateStatus(`[${meta.icon} ${meta.label}] 已定位至文献第 ${targetAnn.page} 页批注: “${targetAnn.text.slice(0, 16)}...”`);
+  cards[(currentAnnJumpIndex + 1) % cards.length].click();
 }
 
 // 将批注一键推入图谱生成实证/思考节点
@@ -3089,6 +3207,16 @@ function initReaderAnnotationSystem() {
     };
   }
 
+  // 文献选区直接沿用当前节点的概念追问。
+  document.getElementById('btn-ann-inquiry').onclick = () => {
+    const parent = graph.nodes.find(n => n.id === selectedNodeId);
+    if (!parent || !pendingAnnotationSelection) return;
+    openConceptInquiryModal(parent, pendingAnnotationSelection.text);
+    pendingAnnotationSelection = null;
+    annToolbar.style.display = 'none';
+    window.getSelection()?.removeAllRanges();
+  };
+
   // 4. 点击 "📋 复制"
   const btnAnnCopy = document.getElementById('btn-ann-copy');
   if (btnAnnCopy) {
@@ -3145,23 +3273,27 @@ function initReaderAnnotationSystem() {
       annotation.note = noteInput.value;
       annotation.updatedAt = new Date().toISOString();
       workspace.dirty = true;
-      const annotationSessionId = currentSessionId;
+      const currentReader = reader;
 
       const saveStatus = document.getElementById('bubble-save-status');
       if (saveStatus) saveStatus.innerText = '正在保存...';
 
       clearTimeout(noteDebounceTimer);
-      noteDebounceTimer = setTimeout(async () => {
-        if (currentSessionId !== annotationSessionId) return;
-        const annotation = (graph.annotations || []).find(a => a.id === annotationId);
-        if (!annotation) return;
+      // Closing a note should flush the text now, even before the idle timer.
+      const commit = async () => {
+        if (noteInput.onchange !== commit || currentReader.session !== workspace) return;
+        noteInput.onchange = null;
+        clearTimeout(noteDebounceTimer);
         const saved = await saveGraph(false);
+        if (reader !== currentReader || noteInput.onchange) return;
         if (saveStatus && currentActiveAnnotation?.id === annotationId) {
           saveStatus.innerText = saved ? '已自动保存' : '保存失败';
         }
         renderAnnotationsForPage(annotation.page);
         renderAnnotationsSidebar();
-      }, 400);
+      };
+      noteInput.onchange = commit;
+      noteDebounceTimer = setTimeout(commit, 400);
     };
   }
 
@@ -3213,6 +3345,7 @@ function initReaderAnnotationSystem() {
       annPanel.style.display = isVisible ? 'none' : 'flex';
       btnAnnotations.classList.toggle('active', !isVisible);
       if (!isVisible) {
+        document.getElementById('btn-close-outline').click();
         renderAnnotationsSidebar();
       }
     };
@@ -3228,6 +3361,7 @@ function initReaderAnnotationSystem() {
   if (annSearchInput) {
     annSearchInput.oninput = () => {
       currentAnnSearchQuery = annSearchInput.value;
+      currentAnnJumpIndex = -1;
       renderAnnotationsSidebar();
     };
   }
@@ -3237,6 +3371,7 @@ function initReaderAnnotationSystem() {
       document.querySelectorAll('.ann-filter-pill').forEach(p => p.classList.remove('active'));
       pill.classList.add('active');
       currentAnnFilter = pill.dataset.filter || 'all';
+      currentAnnJumpIndex = -1;
       renderAnnotationsSidebar();
     };
   });
@@ -3262,9 +3397,8 @@ function initReaderAnnotationSystem() {
   });
 
   // 12. 滚动时自动隐藏浮动工具条
-  const pdfViewContainer = document.getElementById('pdf-view-container');
-  if (pdfViewContainer) {
-    pdfViewContainer.addEventListener('scroll', () => {
+  for (const container of document.querySelectorAll('#pdf-view-container, #paper-content')) {
+    container.addEventListener('scroll', () => {
       if (annToolbar && annToolbar.style.display !== 'none') {
         annToolbar.style.display = 'none';
       }
@@ -3292,6 +3426,7 @@ function createAnnotationFromPending(status = 'confused', openBubble = false) {
     docTitle: currentDocTitle || '',
     page: p.pageNum,
     text: p.text,
+    textStart: p.textStart,
     note: '',
     status: status,
     rects: p.rects,
@@ -3301,7 +3436,7 @@ function createAnnotationFromPending(status = 'confused', openBubble = false) {
 
   graph.annotations.push(newAnn);
   debouncedSave();
-  renderAnnotationsForSlot(p.slot, p.pageNum);
+  renderAnnotationsForPage(p.pageNum);
   updateReaderAnnotationCount();
   renderAnnotationsSidebar();
   refreshOutlineHeatmap();
@@ -3314,7 +3449,7 @@ function createAnnotationFromPending(status = 'confused', openBubble = false) {
   updateStatus(`[${meta.icon} ${meta.label}] 已为第 ${p.pageNum} 页添加学习批注`);
 
   if (openBubble) {
-    const badge = p.slot.querySelector(`.pdf-ann-badge[data-ann-id="${CSS.escape(newAnn.id)}"]`);
+    const badge = p.slot.querySelector(`:is(.pdf-ann-badge, .md-ann-highlight)[data-ann-id="${CSS.escape(newAnn.id)}"]`);
     openNoteBubble(newAnn, badge || p.slot);
   }
 
@@ -3329,7 +3464,9 @@ function handlePdfTextSelection(e) {
   if (annToolbar && annToolbar.contains(e.target)) return;
   if (noteBubble && noteBubble.contains(e.target)) return;
 
+  const current = reader;
   setTimeout(() => {
+    if (reader !== current || activeTab !== 'reader') return;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) {
       if (annToolbar) annToolbar.style.display = 'none';
@@ -3368,6 +3505,10 @@ function handlePdfTextSelection(e) {
     }
 
     if (slot) {
+      if (!slot.contains(range.commonAncestorContainer)) {
+        updateStatus('跨页内容请分两次选择并批注。');
+        return;
+      }
       const pageNum = parseInt(slot.dataset.page, 10) || currentPdfPageNum;
       const clientRects = range.getClientRects();
       const slotRect = slot.getBoundingClientRect();
@@ -3397,12 +3538,9 @@ function handlePdfTextSelection(e) {
         rects: normalizedRects
       };
     } else {
-      pendingAnnotationSelection = {
-        pageNum: 1,
-        slot: mdContainer,
-        text,
-        rects: [{ x: 0.05, y: 0.05, w: 0.9, h: 0.05 }]
-      };
+      const quote = markdownQuote(mdContainer, range);
+      if (!quote) return;
+      pendingAnnotationSelection = { ...quote, pageNum: 1, slot: mdContainer, rects: [] };
     }
 
     showReaderAnnotationToolbar(boundRect);
@@ -3413,16 +3551,17 @@ function showReaderAnnotationToolbar(rect) {
   const toolbar = document.getElementById('reader-annotation-toolbar');
   if (!toolbar) return;
 
+  document.getElementById('btn-ann-inquiry').style.display = selectedNodeId ? 'flex' : 'none';
   toolbar.style.display = 'flex';
-  const tbWidth = 460;
-  const tbHeight = 44;
+  const tbWidth = toolbar.offsetWidth;
+  const tbHeight = toolbar.offsetHeight;
 
   let left = rect.left + rect.width / 2 - tbWidth / 2;
   left = Math.max(16, Math.min(window.innerWidth - tbWidth - 16, left));
 
   let top = rect.top - tbHeight - 10;
   if (top < 10) {
-    top = rect.bottom + 10;
+    top = Math.min(rect.bottom + 10, window.innerHeight - tbHeight - 10);
   }
 
   toolbar.style.left = `${left}px`;
@@ -3598,47 +3737,32 @@ function setupPdfSnipper() {
       return;
     }
 
-    // 寻找截取框中心点落在哪一个页面插槽内
-    const centerY = y + h / 2;
-    let targetSlot = null;
-    let targetPageNum = currentPdfPageNum;
-
-    for (const [p, item] of pdfPages?.slots.entries() || []) {
-      const top = item.slot.offsetTop;
-      const bottom = top + item.slot.offsetHeight;
-      if (centerY >= top && centerY <= bottom) {
-        targetSlot = item.slot;
-        targetPageNum = p;
-        break;
-      }
+    // Compare the selection with rendered canvas bounds in viewport coordinates.
+    // Slot offsets can use another parent, particularly after scrolling or zooming.
+    const left = rect.left + x;
+    const top = rect.top + y;
+    let canvas, bounds, targetPageNum;
+    for (const [page, item] of pdfPages?.slots.entries() || []) {
+      if (!item.rendered) continue;
+      const candidate = item.slot.querySelector('.pdf-canvas');
+      const box = candidate.getBoundingClientRect();
+      if (left < box.left || top < box.top || left + w > box.right || top + h > box.bottom) continue;
+      canvas = candidate;
+      bounds = box;
+      targetPageNum = page;
+      break;
     }
-
-    if (!targetSlot) {
-      targetSlot = document.getElementById(`pdf-slot-${currentPdfPageNum}`);
-    }
-
-    const canvas = targetSlot ? targetSlot.querySelector('.pdf-canvas') : null;
-    if (!canvas || !canvas.clientWidth) {
-      alert("目标页面画布尚未完成渲染，请滚动至该页稍候重试。");
-      toggleSnip(false);
+    if (!canvas) {
+      snipBox.style.display = 'none';
+      showToastNotification('请在同一张已显示的论文页面内框选。');
       return;
     }
-
-    // 计算相对于目标页面插槽的局部截取坐标
-    const slotTop = targetSlot.offsetTop;
-    const slotLeft = targetSlot.offsetLeft;
-    const relX = Math.max(0, x - slotLeft);
-    const relY = Math.max(0, y - slotTop);
-    const relW = Math.min(w, canvas.clientWidth - relX);
-    const relH = Math.min(h, canvas.clientHeight - relY);
-
-    const scaleX = canvas.width / canvas.clientWidth;
-    const scaleY = canvas.height / canvas.clientHeight;
-
-    const cropX = Math.round(relX * scaleX);
-    const cropY = Math.round(relY * scaleY);
-    const cropW = Math.round(relW * scaleX);
-    const cropH = Math.round(relH * scaleY);
+    const scaleX = canvas.width / bounds.width;
+    const scaleY = canvas.height / bounds.height;
+    const cropX = Math.floor((left - bounds.left) * scaleX);
+    const cropY = Math.floor((top - bounds.top) * scaleY);
+    const cropW = Math.min(canvas.width - cropX, Math.ceil((left + w - bounds.left) * scaleX) - cropX);
+    const cropH = Math.min(canvas.height - cropY, Math.ceil((top + h - bounds.top) * scaleY) - cropY);
 
     const offscreen = document.createElement('canvas');
     offscreen.width = cropW;
@@ -3647,17 +3771,21 @@ function setupPdfSnipper() {
     offCtx.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
 
     const dataUrl = offscreen.toDataURL('image/png');
-    const citation = `${currentDocTitle} (P.${targetPageNum} 视觉切片)`;
+    const docName = graph.activeDoc?.name || currentDocTitle;
+    const citation = `${docName} (P.${targetPageNum} 视觉切片)`;
     const newId = `n_snip_${Date.now()}`;
 
     const newNode = {
       id: newId,
       kind: 'material',
-      title: `公式/图表实证: P.${targetPageNum}`,
+      title: `图表切片 · P.${targetPageNum}`,
       imageUrl: dataUrl,
-      excerpt: `![公式切片](${dataUrl})`,
-      content: `![公式切片](${dataUrl})`,
-      citation: citation,
+      ocrSource: {
+        doc_name: docName, target_page: targetPageNum,
+        pageWidth: canvas.width, pageHeight: canvas.height,
+        x: cropX, y: cropY, width: cropW, height: cropH
+      },
+      citation,
       status: 'done',
       ocrStatus: 'pending',
       x: 80 + Math.random() * 40,
@@ -3671,87 +3799,112 @@ function setupPdfSnipper() {
     selectNode(newId);
 
     toggleSnip(false);
-    updateStatus(`已截取第 ${targetPageNum} 页原版公式/插图入图，正在逆向提取 LaTeX 表达式...`);
+    transcribeFormula(newNode);
+  };
+}
 
-    // 自动调用大模型多模态公式反编译与变量解析
-    transcribeFormula(newNode, dataUrl, citation);
+const ocrRequests = new Map();
+
+function renderSlice(node, fullscreen = false) {
+  const image = sliceImage(node);
+  const active = ocrRequests.get(node.id)?.session === workspace;
+  const retry = !fullscreen && image && (active || ['pending', 'failed'].includes(node.ocrStatus));
+  const label = active && !isManual(node) ? '正在识别截图' : sliceLabel(node);
+  return `
+    ${image ? `<img src="${escapeHtml(image)}" style="display:block;max-width:100%;max-height:${fullscreen ? '65vh' : '180px'};margin:0 auto 8px;background:white;" alt="论文原始截图">` : ''}
+    <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
+      ${escapeHtml(label)}
+      ${retry ? '<button type="button" data-retry-ocr class="btn">重试</button>' : ''}
+    </div>`;
+}
+
+function renderOcrDraft(node) {
+  const container = document.getElementById('ocr-draft');
+  if (!container) return;
+  container.replaceChildren();
+  if (!node.ocrDraft) return;
+  container.innerHTML = `<details>
+    <summary>对照视觉模型输出（未纳入上下文） · ${escapeHtml(node.ocrDraftModel || '模型未记录')}</summary>
+    <pre style="max-height:200px;overflow:auto;white-space:pre-wrap">${escapeHtml(node.ocrDraft)}</pre>
+    <button type="button" class="btn">用此转录替换手工编辑</button>
+  </details>`;
+  const draft = node.ocrDraft;
+  container.querySelector('button').onclick = () => {
+    const live = graph.nodes.find(n => n.id === node.id);
+    if (!live || live.ocrDraft !== draft) return;
+    if (!confirm('确定用这份视觉模型输出替换手工编辑的转录吗？')) return;
+    ocrRequests.delete(node.id);
+    setTranscription(live, draft, live.ocrDraftModel || '');
+    saveGraph();
+    renderNodes();
+    updateContextInspector();
   };
 }
 
 window.retryOcrFormula = (nodeId, event) => {
-  if (event) event.stopPropagation();
-  const target = graph.nodes.find(n => n.id === nodeId);
-  if (!target || !target.imageUrl) {
-    alert("该节点未包含有效的截取图像。");
-    return;
-  }
-  transcribeFormula(target.id, target.imageUrl, target.citation || target.title);
+  event?.stopPropagation();
+  const node = graph.nodes.find(n => n.id === nodeId);
+  if (!node || !sliceImage(node)) return alert("该节点未包含有效的截取图像。");
+  return transcribeFormula(node);
 };
 
-async function transcribeFormula(nodeOrId, imageUrl, citation) {
-  const session = workspace;
-  const nodeId = typeof nodeOrId === 'string' ? nodeOrId : nodeOrId.id;
-  const liveNode = graph.nodes.find(n => n.id === nodeId);
-  if (liveNode) {
-    liveNode.ocrStatus = 'pending';
-    if (!liveNode.imageUrl && imageUrl) liveNode.imageUrl = imageUrl;
-    renderNodes();
-    if (selectedNodeId === nodeId) updateContextInspector();
-  }
-  updateStatus(`正在请求视觉模型逆向提取公式与参数...`);
-
+async function transcribeFormula(node) {
+  const imageUrl = sliceImage(node);
+  const citation = node.citation || node.title;
+  const request = { session: workspace };
+  ocrRequests.set(node.id, request);
+  renderNodes();
+  updateStatus('正在请求视觉模型识别截图…');
+  let data;
   try {
     const res = await fetch('/api/ocr-formula', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ imageUrl, citation })
     });
-    const data = await res.json();
-    if (workspace !== session) return;
-    const targetNode = graph.nodes.find(n => n.id === nodeId);
-    if (targetNode) {
-      if (data.ok && data.analysis) {
-        targetNode.ocrStatus = 'done';
-        targetNode.content = data.analysis;
-        targetNode.excerpt = data.analysis;
-        saveGraph();
-        renderNodes();
-        if (selectedNodeId === nodeId) updateContextInspector();
-        updateStatus(`已成功将《${citation}》反编译为标准 LaTeX 公式与物理释义`);
-      } else {
-        targetNode.ocrStatus = 'failed';
-        saveGraph();
-        renderNodes();
-        updateStatus(`公式反编译未完成: ${data.error || '未能识别有效内容'}`);
-        showEngineDiagnosticModal(data);
-      }
+    data = await res.json();
+    if (!res.ok || !data?.ok || typeof data.analysis !== 'string' || !withoutImageData(data.analysis).trim()) {
+      data = { ...data, ok: false, error: data?.error || '未返回有效转录' };
     }
-  } catch (err) {
-    console.error("公式解析异常:", err);
-    if (workspace !== session) return;
-    const targetNode = graph.nodes.find(n => n.id === nodeId);
-    if (targetNode) {
-      targetNode.ocrStatus = 'failed';
-      saveGraph();
-      renderNodes();
-      if (selectedNodeId === nodeId) updateContextInspector();
+  } catch (error) {
+    data = { ok: false, error_type: 'network_error', error: error.message,
+      api_base: currentConfig.api_base, model: currentConfig.vision_model || currentConfig.model };
+  }
+  // Requests can complete out of order or after switching sessions. Only the
+  // latest result for this exact image can be used, and edits remain primary.
+  if (ocrRequests.get(node.id) !== request) return;
+  ocrRequests.delete(node.id);
+  if (workspace !== request.session) return;
+  const target = graph.nodes.find(n => n.id === node.id);
+  if (!target || !isSlice(target) || sliceImage(target) !== imageUrl) return;
+  target.imageUrl = imageUrl;
+  if (data.ok) {
+    const text = withoutImageData(data.analysis).trim();
+    const model = typeof data.model_used === 'string' ? data.model_used : '';
+    if (isManual(target)) {
+      target.ocrDraft = text;
+      target.ocrDraftModel = model;
+      showToastNotification('已保留手工编辑。可在切片详情中对照新转录。');
+    } else {
+      setTranscription(target, text, model);
     }
-    updateStatus(`网络连接或调用异常: ${err.message}`);
-    showEngineDiagnosticModal({
-      ok: false,
-      error_type: 'network_error',
-      error: `视觉多模态接口网络请求异常: ${err.message}`,
-      api_base: currentConfig.api_base,
-      model: currentConfig.vision_model || currentConfig.model,
-      diagnostics: [
-        "请检查当前服务商是否支持多模态视觉模型",
-        "可前往【⚙️ 引擎配置】选择【Qwen2.5-VL-72B】或【Gemini 3.8 Flash】视觉引擎"
-      ]
-    });
+    updateStatus('已收到视觉模型转录，请对照截图核验。');
+  } else {
+    if (!isManual(target) && target.ocrStatus !== 'done') target.ocrStatus = 'failed';
+    updateStatus('识别未完成，已保留截图及原有内容。');
+    showEngineDiagnosticModal(data);
+  }
+  saveGraph();
+  renderNodes();
+  requestAnimationFrame(() => renderEdges());
+  const editor = document.getElementById('node-edit-excerpt');
+  if (editor && selectedNodeId === node.id && document.activeElement?.closest('#inspector-content textarea, #inspector-content input')) {
+    if (isManual(target)) renderOcrDraft(target);
+    else editor.value = materialText(target);
+  } else if (selectedNodeId === node.id || !document.activeElement?.closest('#inspector-content')) {
+    updateContextInspector();
   }
 }
-
-
 
 async function loadSessionsListOnly() {
   const session = workspace;
@@ -3799,7 +3952,7 @@ function renderSessionsList() {
         </div>
       </div>
       <div class="session-item-meta">
-        <span class="session-node-tag">${s.nodeCount || 0} 个节点</span>
+        <span class="session-node-tag">${s.unavailable ? "文件不可读" : (s.nodeCount || 0) + " 个节点"}</span>
         <span>${dateStr}</span>
       </div>
     `;
@@ -3901,6 +4054,36 @@ async function switchSession(sessionId) {
   if (graph.nodes.some(n => generating.has(generationKey(n.id))) &&
       !confirm("当前课题的解答仍在生成，切换后将在原课题保存。确定切换吗？")) return;
   return sessionAction('switch', { sessionId });
+}
+
+function downloadSession() {
+  if (!workspace || switching) return;
+  const file = new Blob([JSON.stringify(graph)], { type: 'application/json' });
+  const link = document.createElement('a');
+  link.download = `${currentSessionId}-backup.json`;
+  link.href = URL.createObjectURL(file);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function restoreSessionFile(file) {
+  if (!file || switching || !workspace) return;
+  const source = workspace;
+  try {
+    if (file.size > 64 * 1024 * 1024) throw new Error('副本超过 64 MiB。');
+    const snapshot = JSON.parse(await file.text());
+    if (!Array.isArray(snapshot?.nodes) || !Array.isArray(snapshot?.edges)) {
+      throw new Error('请选择包含节点和连线的课题 JSON 文件。');
+    }
+    if (source !== workspace || switching) return;
+    const name = typeof snapshot.project === 'string' && snapshot.project.trim() || '未命名课题';
+    const title = name + '（恢复副本）';
+    if (confirm(`将恢复为新课题“${title}”，共 ${snapshot.nodes.length} 个节点。不会覆盖现有课题。继续吗？`)) {
+      await sessionAction('new', { title, graph: snapshot });
+    }
+  } catch (error) {
+    alert(error instanceof SyntaxError ? '文件不是有效的 JSON 副本。' : error.message);
+  }
 }
 
 async function handleCreateNewSession() {
@@ -4139,16 +4322,7 @@ function setupEventListeners() {
     const mouseX = e.clientX - rect.left;
     const mouseY = e.clientY - rect.top;
     const zoomFactor = 1.08;
-    const oldZoom = zoom;
-    if (e.deltaY < 0) {
-      zoom = Math.min(zoom * zoomFactor, 2.5);
-    } else {
-      zoom = Math.max(zoom / zoomFactor, 0.4);
-    }
-    pan.x = mouseX - (mouseX - pan.x) * (zoom / oldZoom);
-    pan.y = mouseY - (mouseY - pan.y) * (zoom / oldZoom);
-    world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
-    updateZoomIndicator();
+    zoomCanvas(e.deltaY < 0 ? zoomFactor : 1 / zoomFactor, mouseX, mouseY);
   }, { passive: false });
 
   // 连线与下游断线触发
@@ -4224,15 +4398,16 @@ function setupEventListeners() {
   if (btnAddTracer) {
     btnAddTracer.onclick = () => {
       const newId = `n_tracer_${Date.now()}`;
-      const screenCenter = screenToWorld(window.innerWidth / 3, window.innerHeight / 2.5);
+      // Selecting the new card opens the inspector. Keep its controls to the left of it.
+      const available = window.innerWidth - drawer.offsetWidth;
+      const screenCenter = screenToWorld((available > 0 ? available : window.innerWidth) / 2, window.innerHeight / 2.5);
       if (!appendGraphNode({
         id: newId,
         kind: 'tracer',
         tracer: 'socket_lifecycle',
-        title: '并发套接字生命周期单步器 (CS:APP 第 11 章)',
-        question: '探索多进程并发服务器下描述符拷贝、引用计数(refcnt)与四次挥手触发机理',
+        ...tracerDefaults.socket_lifecycle,
         width: 740,
-        x: Math.max(40, screenCenter.x - 200),
+        x: screenCenter.x - 370,
         y: Math.max(40, screenCenter.y - 120)
       })) return;
       saveGraph();
@@ -4251,19 +4426,7 @@ function setupEventListeners() {
 
   const btnPasteClipboard = document.getElementById('btn-paste-clipboard');
   if (btnPasteClipboard) {
-    btnPasteClipboard.onclick = async () => {
-      try {
-        const text = await navigator.clipboard.readText();
-        const contentInput = document.getElementById('code-modal-content');
-        if (contentInput && text) {
-          contentInput.value = text;
-          autoDetectCodeMeta(text);
-          updateStatus("已从剪贴板粘贴源码！");
-        }
-      } catch (err) {
-        alert("无法直接访问系统剪贴板，请使用 Ctrl+V 手动粘贴。");
-      }
-    };
+    btnPasteClipboard.onclick = () => pasteCode(false);
   }
 
   const btnSubmitCodeModal = document.getElementById('btn-submit-code-modal');
@@ -4272,10 +4435,10 @@ function setupEventListeners() {
       const title = (document.getElementById('code-modal-title')?.value || '').trim();
       const lang = (document.getElementById('code-modal-lang')?.value || 'c').trim();
       const citation = (document.getElementById('code-modal-citation')?.value || '').trim();
-      const content = (document.getElementById('code-modal-content')?.value || '').trim();
+      const content = document.getElementById('code-modal-content').value;
       const targetId = document.getElementById('code-modal-target-node')?.value;
 
-      if (!content) {
+      if (!content.trim()) {
         alert("请在输入框中填入或粘贴源码内容！");
         return;
       }
@@ -4585,7 +4748,7 @@ function setupEventListeners() {
     }
 
     if (visionSelect) {
-      let vHtml = `<option value="">自动路由 (根据主模型与服务商自适应)</option>`;
+      let vHtml = `<option value="">使用主模型（需支持图片输入）</option>`;
       if (preset.vision_models && preset.vision_models.length > 0) {
         vHtml += `<optgroup label="${preset.name} 推荐多模态视觉">`;
         preset.vision_models.forEach(vm => {
@@ -5025,25 +5188,12 @@ function setupEventListeners() {
   };
 
   // 缩放控制按钮
-  const zoomInBtn = document.getElementById('btn-zoom-in');
-  if (zoomInBtn) {
-    zoomInBtn.onclick = () => {
-      zoom = Math.min(zoom * 1.15, 2.5);
-      world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
-      updateZoomIndicator();
-      renderEdges();
-    };
+  function zoomInCenter(factor) {
+    const area = canvasViewport();
+    zoomCanvas(factor, area.width / 2, area.height / 2);
   }
-
-  const zoomOutBtn = document.getElementById('btn-zoom-out');
-  if (zoomOutBtn) {
-    zoomOutBtn.onclick = () => {
-      zoom = Math.max(zoom / 1.15, 0.4);
-      world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
-      updateZoomIndicator();
-      renderEdges();
-    };
-  }
+  document.getElementById('btn-zoom-in').onclick = () => zoomInCenter(1.15);
+  document.getElementById('btn-zoom-out').onclick = () => zoomInCenter(1 / 1.15);
 
   const zoomFitBtn = document.getElementById('btn-zoom-fit');
   if (zoomFitBtn) {
@@ -5091,13 +5241,11 @@ function setupEventListeners() {
   const cardModal = document.getElementById('card-modal');
   const closeCardBtn = document.getElementById('btn-close-card-modal');
   if (closeCardBtn) {
-    closeCardBtn.onclick = () => {
-      cardModal.style.display = 'none';
-    };
+    closeCardBtn.onclick = closeCardModal;
   }
   if (cardModal) {
     cardModal.addEventListener('click', (e) => {
-      if (e.target === cardModal) cardModal.style.display = 'none';
+      if (e.target === cardModal) closeCardModal();
     });
   }
 
@@ -5113,6 +5261,14 @@ function setupEventListeners() {
   if (btnCloseSidebar) btnCloseSidebar.onclick = () => closeSidebar();
   if (sidebarBackdrop) sidebarBackdrop.onclick = () => closeSidebar();
   if (btnNewSession) btnNewSession.onclick = () => handleCreateNewSession();
+  document.getElementById('btn-export-session').onclick = downloadSession;
+  const backup = document.getElementById('session-file');
+  document.getElementById('btn-import-session').onclick = () => backup.click();
+  backup.onchange = () => {
+    const file = backup.files[0];
+    backup.value = '';
+    restoreSessionFile(file);
+  };
 
   // 全局快捷键与 Esc 键
   window.addEventListener('keydown', (e) => {
@@ -5147,7 +5303,7 @@ function setupEventListeners() {
       }
       const sidebar = document.getElementById('sidebar-sessions');
       if (sidebar && sidebar.classList.contains('open')) closeSidebar();
-      if (cardModal && cardModal.style.display === 'flex') cardModal.style.display = 'none';
+      if (cardModal && cardModal.style.display === 'flex') closeCardModal();
       if (inquiryModal && inquiryModal.style.display === 'flex') inquiryModal.style.display = 'none';
       if (settingsModal && settingsModal.style.display === 'flex') closeSettings();
       const codeModal = document.getElementById('code-modal');
@@ -5264,7 +5420,8 @@ function closePortPopover() {
 
 function openCodeModal() {
   const modal = document.getElementById('code-modal');
-  if (!modal) return;
+  if (!modal || modal.style.display === 'flex') return;
+  document.getElementById('code-modal-lang').value = 'c';
   const titleInput = document.getElementById('code-modal-title');
   const citationInput = document.getElementById('code-modal-citation');
   const contentInput = document.getElementById('code-modal-content');
@@ -5287,46 +5444,46 @@ function openCodeModal() {
     });
   }
 
-  // 尝试自动读取系统剪贴板
-  if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-    navigator.clipboard.readText().then(clipText => {
-      if (clipText && clipText.trim() && contentInput && !contentInput.value) {
-        contentInput.value = clipText.trim();
-        autoDetectCodeMeta(clipText.trim());
-      }
-    }).catch(() => {});
-  }
-
   modal.style.display = 'flex';
-  setTimeout(() => {
-    if (contentInput && contentInput.value) {
-      if (titleInput) titleInput.focus();
-    } else if (contentInput) {
-      contentInput.focus();
-    }
-  }, 60);
+  // Typing (including typing then clearing) takes priority over delayed clipboard reads.
+  contentInput.oninput = () => { codePasteRequest++; };
+  contentInput.focus();
+  pasteCode(true);
 }
 
 function closeCodeModal() {
+  codePasteRequest++;
   const modal = document.getElementById('code-modal');
   if (modal) modal.style.display = 'none';
 }
 
-function autoDetectCodeMeta(text) {
-  const titleInput = document.getElementById('code-modal-title');
-  const citationInput = document.getElementById('code-modal-citation');
-  const langSelect = document.getElementById('code-modal-lang');
-
-  if (/void\s+eval\b|fork\(\)|sigprocmask|setpgid/i.test(text)) {
-    if (titleInput && !titleInput.value) titleInput.value = 'CS:APP eval() 进程组与信号掩码实现';
-    if (citationInput && !citationInput.value) citationInput.value = 'CS:APP3e 第 8.5.6 节 p.534 (csapp/eval.c)';
-    if (langSelect) langSelect.value = 'c';
-  } else if (/%rax|movq|pushq|callq|\$0x/i.test(text)) {
-    if (titleInput && !titleInput.value) titleInput.value = 'x86-64 汇编指令流片段';
-    if (langSelect) langSelect.value = 'assembly';
-  } else if (/def\s+\w+\(|import\s+\w+/i.test(text)) {
-    if (titleInput && !titleInput.value) titleInput.value = 'Python 算法实现片段';
-    if (langSelect) langSelect.value = 'python';
+let codePasteRequest = 0;
+async function pasteCode(automatic) {
+  const request = ++codePasteRequest;
+  const session = workspace;
+  const content = document.getElementById('code-modal-content');
+  const title = document.getElementById('code-modal-title');
+  const lang = document.getElementById('code-modal-lang');
+  const initialLanguage = lang.value;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (session !== workspace || request !== codePasteRequest || !text.trim()) return;
+    content.value = text;
+    // A keyword in a snippet provides no evidence about a book or page number.
+    if (lang.value === initialLanguage) {
+      if (/^\s*(?:(?:async\s+)?def\s+\w+\s*\(|(?:from\s+[\w.]+\s+)?import\s+\w+)/m.test(text)) {
+        lang.value = 'python';
+        if (!title.value) title.value = 'Python 算法实现片段';
+      } else if (/%rax|movq|pushq|callq|\$0x/i.test(text)) {
+        lang.value = 'assembly';
+        if (!title.value) title.value = 'x86-64 汇编指令流片段';
+      }
+    }
+    if (!automatic) updateStatus("已从剪贴板粘贴源码！");
+  } catch {
+    if (!automatic && session === workspace && request === codePasteRequest) {
+      alert("无法直接访问系统剪贴板，请使用 Ctrl+V 手动粘贴。");
+    }
   }
 }
 
@@ -5358,8 +5515,8 @@ function initSelectionToolbar() {
       return;
     }
 
-    // 仅在全屏学术阅读模态框、审查器面板与文献抽屉中激活划词快捷菜单
-    const validContainer = containerEl.closest('.card-modal-body, #inspector-content, #paper-content');
+    // 文献阅读器使用单独的批注工具栏，避免两个菜单同时遮挡选区。
+    const validContainer = containerEl.closest('.card-modal-body, #inspector-content');
     if (!validContainer) {
       toolbar.style.display = 'none';
       return;
@@ -5454,7 +5611,7 @@ function initSelectionToolbar() {
     e.stopPropagation();
     toolbar.style.display = 'none';
     const cardModal = document.getElementById('card-modal');
-    if (cardModal) cardModal.style.display = 'none';
+    if (cardModal) closeCardModal();
 
     const node = graph.nodes.find(n => n.id === currentSelectionNodeId) || graph.nodes.find(n => n.id === selectedNodeId);
     if (node) {
@@ -5542,7 +5699,7 @@ function openCardFullscreen(node) {
 
   const badgeEl = document.getElementById('modal-card-badge');
   badgeEl.className = `node-badge badge-${node.kind}`;
-  badgeEl.innerText = kindNames[node.kind] || node.kind;
+  badgeEl.innerText = isSlice(node) ? '图表切片' : (kindNames[node.kind] || node.kind);
 
   document.getElementById('modal-card-title').innerText = node.title || '学术节点详情';
   document.getElementById('modal-card-id').innerText = `#${node.id}`;
@@ -5550,8 +5707,9 @@ function openCardFullscreen(node) {
   const bodyEl = document.getElementById('modal-card-body');
   if (node.kind === 'material') {
     bodyEl.innerHTML = `
+      ${isSlice(node) ? renderSlice(node, true) : ''}
       <blockquote style="font-size: 15px; line-height: 1.8; color: #a7f3d0; border-left: 4px solid #34d399; padding-left: 14px; background: rgba(16, 185, 129, 0.08); border-radius: 0 8px 8px 0;">
-        ${renderMarkdown(node.excerpt ?? node.content ?? '')}
+        ${renderMarkdown(materialText(node))}
       </blockquote>
       ${node.citation ? `<div class="citation-chip" style="margin-top: 16px; font-size: 12.5px; padding: 4px 12px;">证据出处: ${escapeHtml(node.citation)}</div>` : ''}
     `;
@@ -5562,7 +5720,7 @@ function openCardFullscreen(node) {
           <span class="code-lang-tag">${escapeHtml((node.language || 'c').toUpperCase())}</span>
           <button class="code-copy-btn" type="button" data-copy-snippet>复制代码片段</button>
         </div>
-        <pre class="code-pre" style="max-height: 480px; font-size: 13px;">${highlightCode(node.code || node.content || '', node.language || 'c')}</pre>
+        <pre class="code-pre" style="max-height: 480px; font-size: 13px;"><code>${highlightCode(sourceText(node), node.language || 'c')}</code></pre>
       </div>
       ${node.citation ? `<div class="citation-chip" style="margin-top: 16px; font-size: 12.5px; padding: 4px 12px;">源码出处: ${escapeHtml(node.citation)}</div>` : ''}
     `;
@@ -5590,18 +5748,11 @@ function openCardFullscreen(node) {
       ${node.notes ? `<div style="font-size: 12.5px; color: #94a3b8; font-style: italic; margin-top: 10px;">调试断点备注: ${escapeHtml(node.notes)}</div>` : ''}
     `;
   } else if (node.kind === 'tracer') {
-    bodyEl.innerHTML = `<div class="tracer-fullscreen-host" id="modal-tracer-host"></div>`;
-    const host = document.getElementById('modal-tracer-host');
-    const tracerName = node.tracer || 'socket_lifecycle';
-    import(`/tracers/${tracerName}.js?t=${Date.now()}`)
-      .then(mod => {
-        if (mod && typeof mod.mountTracer === 'function') {
-          mod.mountTracer(host, node.params || {});
-        }
-      })
-      .catch(err => {
-        host.innerHTML = `<div style="padding: 12px; color: #ef4444; font-size: 12px;">沙盒模块加载失败: ${escapeHtml(err.message)}</div>`;
-      });
+    fullscreenTracer = tracerCards.get(node.id);
+    if (fullscreenTracer) {
+      fullscreenTracer.host.className = 'tracer-fullscreen-host';
+      bodyEl.replaceChildren(fullscreenTracer.host);
+    }
   } else {
     bodyEl.innerHTML = `
       <div style="background: rgba(99, 102, 241, 0.08); border-left: 4px solid #6366f1; border-radius: 0 8px 8px 0; padding: 14px 18px; margin-bottom: 20px;">
@@ -5613,7 +5764,8 @@ function openCardFullscreen(node) {
         ${node.status === 'done' ? '<span style="color: #34d399;">● 推演已完成</span>' : '<span style="color: #f59e0b;">● 待生成</span>'}
       </div>
       <div class="markdown-body" style="font-size: 13.5px; line-height: 1.75;">
-        ${node.response ? renderMarkdown(node.response) : '<p style="color: #64748b; font-style: italic;">(该节点暂未生成解答，可在右侧审查器中调用 Gemini 3.8 进行推演)</p>'}
+        ${answerHistory(node)}
+        ${node.response ? renderMarkdown(node.response) : '<p style="color: #64748b; font-style: italic;">(该节点暂未生成解答，可在右侧审查器中生成回答)</p>'}
       </div>
     `;
   }
@@ -5632,15 +5784,16 @@ function openCardFullscreen(node) {
   `;
 
   // 复制卡片全文
-  document.getElementById('modal-btn-copy').onclick = () => {
+  document.getElementById('modal-btn-copy').onclick = async () => {
+    const code = node.kind === 'source_code' ? sourceText(node) : node.code;
     const fullText = `# ${node.title || node.id}\n\n` +
       (node.question ? `**课题问题**: ${node.question}\n\n` : '') +
-      (node.excerpt ? `> ${node.excerpt}\n\n出处: ${node.citation || ''}\n\n` : '') +
-      (node.code ? `\`\`\`${node.language || 'c'}\n${node.code}\n\`\`\`\n\n出处: ${node.citation || ''}\n\n` : '') +
+      (isSlice(node) ? `${sliceLabel(node)}\n\n${materialText(node)}\n\n出处: ${node.citation || ''}\n\n` :
+        node.excerpt ? `> ${node.excerpt}\n\n出处: ${node.citation || ''}\n\n` : '') +
+      (code ? `\`\`\`${node.language || 'c'}\n${code}\n\`\`\`\n\n出处: ${node.citation || ''}\n\n` : '') +
       (node.disassembly ? `### 反汇编\n\`\`\`assembly\n${node.disassembly}\n\`\`\`\n\n` : '') +
       (node.response ? `### 推演结论\n\n${node.response}` : '');
-    navigator.clipboard.writeText(fullText);
-    alert("已将卡片 Markdown 全文复制到剪贴板！");
+    if (await copyCardText(fullText)) alert("已将卡片 Markdown 全文复制到剪贴板！");
   };
 
   modal.style.display = 'flex';
@@ -5700,33 +5853,41 @@ function applySugiyamaLayout(autoFit = true) {
   layoutFrame = requestAnimationFrame(animateEdges);
 }
 
-// 自动全景居中适配视口（防右侧抽屉遮挡）
+function canvasViewport() {
+  const container = document.getElementById('canvas-container');
+  const panel = drawer.classList.contains('open') ? drawer.offsetWidth : 0;
+  const width = container.clientWidth - panel;
+  return { width: width > 100 ? width : container.clientWidth, height: container.clientHeight };
+}
+
+function zoomCanvas(factor, x, y) {
+  const oldZoom = zoom;
+  // Zooming out after fitting a very large graph must not zoom back in.
+  zoom = Math.max(Math.min(0.05, zoom), Math.min(2.5, zoom * factor));
+  pan.x = x - (x - pan.x) * (zoom / oldZoom);
+  pan.y = y - (y - pan.y) * (zoom / oldZoom);
+  world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
+  updateZoomIndicator();
+}
+
+// Reserve room for the bottom controls and the open reading drawer.
 function fitView() {
-  if (!graph.nodes || graph.nodes.length === 0) return;
-  const isDrawerOpen = drawer.classList.contains('open');
-  const drawerW = isDrawerOpen ? drawer.offsetWidth : 0;
-  const availW = window.innerWidth - drawerW - 60;
-  const availH = window.innerHeight - 54 - 60;
-
+  if (!nodeElements.size) return;
+  const { width, height } = canvasViewport();
+  const availW = Math.max(1, width - 48);
+  const availH = Math.max(1, height - 96);
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  graph.nodes.forEach(n => {
-    minX = Math.min(minX, n.x);
-    minY = Math.min(minY, n.y);
-    const el = nodeElements.get(n.id);
-    maxX = Math.max(maxX, n.x + (el?.offsetWidth || n.width || 360));
-    maxY = Math.max(maxY, n.y + (el?.offsetHeight || 240));
-  });
-
-  const graphW = Math.max(100, maxX - minX);
-  const graphH = Math.max(100, maxY - minY);
-
-  const scaleX = availW / graphW;
-  const scaleY = availH / graphH;
-  zoom = Math.min(Math.max(Math.min(scaleX, scaleY), 0.45), 1.0);
-
-  pan.x = 30 - minX * zoom + Math.max(0, (availW - graphW * zoom) / 2);
-  pan.y = 20 - minY * zoom + Math.max(0, (availH - graphH * zoom) / 2);
-
+  for (const el of nodeElements.values()) {
+    minX = Math.min(minX, el.offsetLeft);
+    minY = Math.min(minY, el.offsetTop);
+    maxX = Math.max(maxX, el.offsetLeft + el.offsetWidth);
+    maxY = Math.max(maxY, el.offsetTop + el.offsetHeight);
+  }
+  const graphW = Math.max(1, maxX - minX);
+  const graphH = Math.max(1, maxY - minY);
+  zoom = Math.min(availW / graphW, availH / graphH, 1);
+  pan.x = 24 - minX * zoom + (availW - graphW * zoom) / 2;
+  pan.y = 24 - minY * zoom + (availH - graphH * zoom) / 2;
   world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
   updateZoomIndicator();
   renderEdges();
@@ -5734,7 +5895,7 @@ function fitView() {
 
 function updateZoomIndicator() {
   const el = document.getElementById('zoom-indicator');
-  if (el) el.innerText = `${Math.round(zoom * 100)}%`;
+  if (el) el.innerText = zoom < 0.01 ? '<1%' : `${Math.round(zoom * 100)}%`;
 }
 
 function deleteNode(id) {
@@ -5774,7 +5935,7 @@ function updateStatus(text) {
   }
   const visionEl = document.getElementById('status-vision-name');
   if (visionEl) {
-    const raw = currentConfig.vision_model || '自动路由';
+    const raw = currentConfig.vision_model || currentConfig.model;
     const shortName = raw.includes('/') ? raw.split('/').pop() : raw;
     visionEl.innerText = shortName;
   }
@@ -5820,8 +5981,8 @@ function highlightCode(code, lang = 'c') {
 
     str = str.replace(/\b(0x[0-9a-fA-F]+|\d+)\b/g, '<span class="tok-num">$1</span>');
 
-    strings.forEach((s, i) => { str = str.replace(`___STR${i}___`, s); });
-    comments.forEach((c, i) => { str = str.replace(`___COMM${i}___`, c); });
+    strings.forEach((s, i) => { str = str.replace(`___STR${i}___`, () => s); });
+    comments.forEach((c, i) => { str = str.replace(`___COMM${i}___`, () => c); });
     return str;
   } else if (safeLang === 'assembly' || safeLang === 'asm' || safeLang === 'x86' || safeLang === 'x86_64') {
     str = str.replace(/\b(movq|movl|movw|movb|pushq|popq|callq|call|retq|ret|jmp|je|jne|js|jns|jg|jge|jl|jle|ja|jae|jb|jbe|test|testq|testl|cmp|cmpq|cmpl|addq|addl|subq|subl|leaq|leal|xorq|xorl|andq|andl|orq|orl|nop|syscall|int)\b/gi, '<span class="tok-kw">$1</span>');
@@ -5829,17 +5990,22 @@ function highlightCode(code, lang = 'c') {
     str = str.replace(/(\$(?:0x[0-9a-fA-F]+|\d+))/g, '<span class="tok-num">$1</span>');
     str = str.replace(/(#[^\n]*|\/\/[^\n]*)/g, '<span class="tok-comm">$1</span>');
     return str;
-  } else if (safeLang === 'python' || safeLang === 'py') {
-    str = str.replace(/(#[^\n]*)/g, '<span class="tok-comm">$1</span>');
-    str = str.replace(/("(\\"|[^"])*?"|'(\\'|[^'])*?')/g, '<span class="tok-str">$1</span>');
-    str = str.replace(/\b(def|class|import|from|return|if|elif|else|while|for|in|try|except|finally|with|as|pass|break|continue|lambda|yield|async|await|None|True|False|is|not|and|or)\b/g, '<span class="tok-kw">$1</span>');
-    str = str.replace(/\b(0x[0-9a-fA-F]+|\d+)\b/g, '<span class="tok-num">$1</span>');
-    return str;
-  } else if (safeLang === 'bash' || safeLang === 'sh' || safeLang === 'shell') {
-    str = str.replace(/(#[^\n]*)/g, '<span class="tok-comm">$1</span>');
-    str = str.replace(/("(\\"|[^"])*?"|'(\\'|[^'])*?')/g, '<span class="tok-str">$1</span>');
-    str = str.replace(/\b(echo|cd|ls|export|source|if|then|fi|elif|else|for|in|do|done|while|case|esac|exit|set|shift)\b/g, '<span class="tok-kw">$1</span>');
-    return str;
+  } else if (['python', 'py', 'bash', 'sh', 'shell'].includes(safeLang)) {
+    // Separate strings/comments before inserting spans. Running the Python
+    // keyword matcher over generated HTML would also highlight its "class".
+    const python = safeLang === 'python' || safeLang === 'py';
+    const keywords = python
+      ? /\b(def|class|import|from|return|if|elif|else|while|for|in|try|except|finally|with|as|pass|break|continue|lambda|yield|async|await|None|True|False|is|not|and|or)\b/g
+      : /\b(echo|cd|ls|export|source|if|then|fi|elif|else|for|in|do|done|while|case|esac|exit|set|shift)\b/g;
+    return code.split(/(#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')/g).map((part, index) => {
+      const text = escapeHtml(part);
+      if (index % 2) {
+        const type = part.startsWith('#') ? 'comm' : 'str';
+        return '<span class="tok-' + type + '">' + text + '</span>';
+      }
+      const marked = text.replace(keywords, '<span class="tok-kw">$1</span>');
+      return python ? marked.replace(/\b(0x[0-9a-fA-F]+|\d+)\b/g, '<span class="tok-num">$1</span>') : marked;
+    }).join('');
   }
 
   return str;
@@ -5863,16 +6029,25 @@ document.addEventListener('click', async event => {
   }
 });
 
-window.copySnippetText = function(nodeId, event) {
+function sourceText(node) {
+  return node.code ?? node.content ?? '';
+}
+
+async function copyCardText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    alert("复制失败，请手动选择复制。");
+    return false;
+  }
+}
+
+window.copySnippetText = async function(nodeId, event) {
   if (event) event.stopPropagation();
   const node = graph.nodes.find(n => n.id === nodeId);
   if (!node) return;
-  const text = node.code || node.content || '';
-  navigator.clipboard.writeText(text).then(() => {
-    updateStatus("已复制源码片段至剪贴板！");
-  }).catch(() => {
-    alert("复制失败，请手动选择复制。");
-  });
+  if (await copyCardText(sourceText(node))) updateStatus("已复制源码片段至剪贴板！");
 };
 
 window.toggleCodeWrap = function(btn, nodeId, event) {
@@ -5990,5 +6165,31 @@ function escapeHtml(str) {
 
 document.body.inert = true;
 init().catch(error => {
-  alert(`工作区载入失败，请检查服务和本地数据后刷新。\n${error.message}`);
-}).finally(() => { document.body.inert = !workspace; });
+  document.body.inert = false;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'startup-error';
+  dialog.innerHTML = `<h2>无法打开工作区</h2><p></p>
+    <button type="button" class="btn btn-primary">重新载入</button>
+    <button type="button" class="btn">新建空白课题</button>`;
+  const message = dialog.querySelector('p');
+  message.textContent = error.message;
+  const [retry, create] = dialog.querySelectorAll('button');
+  retry.onclick = () => window.location.reload();
+  create.hidden = !sessionsList.length;
+  create.onclick = async () => {
+    create.disabled = true;
+    try {
+      await requestJson('/api/sessions/new', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '新研究课题' })
+      });
+      window.location.reload();
+    } catch (err) {
+      message.textContent = err.message;
+      create.disabled = false;
+    }
+  };
+  dialog.oncancel = event => event.preventDefault();
+  document.body.append(dialog);
+  dialog.showModal();
+}).finally(() => { document.body.inert = false; });

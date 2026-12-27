@@ -115,7 +115,7 @@ export function walkUpAncestors(startId, nodes, edges) {
 const GENERATION_FIELDS = [
   'id', 'kind', 'title', 'question', 'excerpt', 'content', 'citation', 'code',
   'language', 'location', 'registers', 'disassembly', 'stack', 'notes',
-  'source_anchor', 'annotation_note', 'annotation_ref'
+  'source_anchor', 'annotation_note', 'annotation_ref', 'ocrStatus', 'ocrModel', 'ocrSource'
 ];
 const ANCESTOR_FIELDS = [...GENERATION_FIELDS, 'response', 'status'];
 

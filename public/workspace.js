@@ -149,6 +149,15 @@ export class GraphSession {
       this.base = JSON.parse(body);
       this.tag = tag;
       this.dirty = body !== JSON.stringify(this.graph);
+      if (data.stale?.length) {
+        const stale = new Set(data.stale);
+        for (const graph of [this.base, this.graph]) {
+          for (const node of graph.nodes) {
+            if (stale.has(node.id) && node.status !== 'pending') node.status = 'stale';
+          }
+        }
+        this.onUpdate(this, { invalidated: true });
+      }
     }
   }
 }

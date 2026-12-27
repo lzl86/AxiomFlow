@@ -74,6 +74,46 @@ class SessionBrowserTests(unittest.TestCase):
         with self.saved():
             self.page.locator(".edge-hitarea").dispatch_event("click")
 
+    def test_backup_roundtrip_is_an_independent_session(self):
+        self.sidebar()
+        with self.page.expect_download() as event:
+            self.page.locator("#btn-export-session").click()
+        backup = event.value.path()
+        snapshot = json.loads(backup.read_text(encoding="utf8"))
+        self.assertEqual(snapshot, self.store.read(self.a)[1])
+        self.assertNotIn("api_key", snapshot)
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        with self.page.expect_file_chooser() as picker:
+            self.page.locator("#btn-import-session").click()
+        picker.value.set_files({"name": "copy.json", "mimeType": "application/json",
+                                "buffer": backup.read_bytes()})
+        self.ready("A（恢复副本）")
+        sid, restored, _ = self.store.read(None)
+        self.assertNotEqual(sid, self.a)
+        self.assertEqual(restored, dict(snapshot, project="A（恢复副本）"))
+        self.assertEqual(self.store.read(self.a)[1], snapshot)
+        self.page.reload()
+        self.ready("A（恢复副本）")
+
+    def test_bad_backup_does_not_replace_open_session(self):
+        self.sidebar()
+        before = self.store.list_sessions()
+        messages = []
+
+        def answer(dialog):
+            messages.append(dialog.message)
+            dialog.accept()
+
+        self.page.on("dialog", answer)
+        for data in (b"{", b'{"nodes":[],"edges":[],"activeDoc":{"url":"/api/graph"}}'):
+            with self.page.expect_event("dialog", predicate=lambda d: d.type == "alert"):
+                self.page.locator("#session-file").set_input_files(
+                    {"name": "broken.json", "mimeType": "application/json", "buffer": data})
+            self.ready("A")
+        self.assertIn("JSON", messages[0])
+        self.assertIn("本地资料库", messages[-1])
+        self.assertEqual(self.store.list_sessions(), before)
+
     def test_cut_then_switch_undo_never_overwrites_another_session(self):
         self.cut()
         self.switch(self.b, "B")
@@ -98,6 +138,24 @@ class SessionBrowserTests(unittest.TestCase):
         nodes = self.store.read(self.a)[1]["nodes"]
         self.assertEqual(len(nodes), 3)
         self.assertEqual(nodes[0]["question"], "Edited after cut")
+
+    def test_unavailable_active_file_falls_back_without_overwriting_it(self):
+        damaged = self.store.directory / (self.a + ".json")
+        damaged.write_text("{", encoding="utf8")
+        self.page.reload()
+        self.ready("B")
+        expect(self.page.locator("#axiom-toast")).to_contain_text("保留")
+        self.assertEqual(damaged.read_text(), "{")
+
+    def test_recover_when_all_graph_files_are_unavailable(self):
+        for path in self.store.directory.glob("session_*.json"):
+            path.write_text("{", encoding="utf8")
+        self.page.reload()
+        dialog = self.page.locator(".startup-error")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name="新建空白课题").click()
+        self.ready("新研究课题")
+        self.assertEqual(len(self.store.list_sessions()["sessions"]), 4)
 
     def test_load_failure_keeps_previous_graph_and_session_id_together(self):
         self.page.route(f"**/api/graph?sessionId={self.b}", lambda r: r.fulfill(
