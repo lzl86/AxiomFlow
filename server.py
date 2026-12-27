@@ -14,6 +14,7 @@ from pathlib import Path
 import uuid
 from session_store import SessionError, SessionStore, node_by_id, workspace_lock
 from graph_validation import generation_context
+from http.client import HTTPException
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
@@ -98,6 +99,10 @@ def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
         res["error_type"] = "connection_refused"
         res["error"] = "模型服务拒绝连接"
         res["diagnostics"] = ["检查服务是否已启动，以及服务商地址和端口号是否正确"]
+    elif isinstance(reason, HTTPException):
+        res["error_type"] = "network_error"
+        res["error"] = "模型服务返回的 HTTP 响应不完整或格式无效"
+        res["diagnostics"] = ["请检查接口或代理是否中断连接，稍后再试"]
     elif isinstance(e, urllib.error.URLError) or isinstance(reason, ConnectionError):
         res["error_type"] = "network_error"
         res["error"] = "无法连接到模型服务"
@@ -358,7 +363,8 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 with open_model(req, timeout=15) as response:
                     result = json.load(response)
                 choices = result.get("choices") if isinstance(result, dict) else None
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                if (not isinstance(choices, list) or not choices or not isinstance(choices[0], dict)
+                        or not isinstance(choices[0].get("message"), dict)):
                     raise ConfigError("服务已响应，但没有返回有效的对话结果，请检查接口地址和模型")
             except Exception as exc:
                 return self._json(analyze_api_exception(exc, api_base, model))
@@ -724,7 +730,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                         try:
                             with open_model(req, timeout=30) as res:
                                 raw_ai_text = completion_text(res)
-                        except OSError as exc:
+                        except (OSError, HTTPException) as exc:
                             return self._json(analyze_api_exception(exc, api_base, model), 502)
                         try:
                             outline_items = evidence.parse_ai_outline(raw_ai_text, total_pages)

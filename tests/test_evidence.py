@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
@@ -234,6 +234,19 @@ class RegenerationTests(unittest.TestCase):
                                                  "prompt": "Question"}, 502)
             self.assertFalse(result["ok"])
         self.assertEqual(self.store.read(self.sid), before)
+
+    @unittest.skipUnless(find_spec("pypdf"), "Install requirements.txt for PDF outline")
+    def test_partial_http_replies_are_reported_as_provider_failures(self):
+        (self.materials / "paper.pdf").write_bytes(make_pdf())
+        with patch.object(server, "open_model", side_effect=IncompleteRead(b"private fragment", 18)):
+            result = self.post("/api/paper-outline", {"doc_name": "paper.pdf", "ai_fallback": True}, 502)
+        self.assertEqual(result["error_type"], "network_error")
+        self.assertNotIn("private fragment", json.dumps(result))
+
+    def test_connection_probe_requires_chat_message(self):
+        with patch.object(server, "open_model", return_value=io.BytesIO(b'{"choices":[{}]}')):
+            result = self.post("/api/test-connection", {"api_base": "http://localhost:1/v1"})
+        self.assertFalse(result["ok"])
 
     def test_ai_outline_checks_the_document_actually_opened(self):
         path = self.materials / "paper.pdf"
