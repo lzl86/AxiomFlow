@@ -769,11 +769,30 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 
+# Some Windows installations assign ephemeral ports as low as 1024. A
+# successful bind can still be unusable by the browser (ERR_UNSAFE_PORT).
+# Nonprivileged entries from https://fetch.spec.whatwg.org/#port-blocking
+_BLOCKED_HTTP_PORTS = {
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+    6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+}
+
+
+def browser_server(port, handler=ThoughtDAGHandler):
+    """Keep the selected socket bound. Only retry OS-assigned ports."""
+    for _ in range(16):
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        if port or (httpd.server_port >= 1024 and httpd.server_port not in _BLOCKED_HTTP_PORTS):
+            return httpd
+        httpd.server_close()
+    raise OSError("未能分配浏览器可访问的端口，请指定端口号后重试。")
+
+
 def run_server():
     with workspace_lock(DATA_DIR):
         MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
         unregistered = init_sessions_storage()
-        with ThreadingHTTPServer(("127.0.0.1", PORT), ThoughtDAGHandler) as httpd:
+        with browser_server(PORT) as httpd:
             print(f"AxiomFlow 已启动 http://127.0.0.1:{httpd.server_port}", flush=True)
             print(f"课题目录 {SESSIONS.directory}", flush=True)
             if unregistered:

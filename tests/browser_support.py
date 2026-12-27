@@ -30,7 +30,7 @@ def run_app():
         atomic_write_json(config, {"api_base": "http://127.0.0.1:1/v1", "model": "local-test",
                                    "vision_model": "local-test", "temperature": 0.2})
         with patch.multiple(server, PUBLIC_DIR=public, MATERIALS_DIR=materials, CONFIG_FILE=config):
-            with server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler) as httpd:
+            with server.browser_server(0, QuietHandler) as httpd:
                 httpd.sessions = SessionStore(root / "sessions")
                 httpd.sessions.initialize()
                 thread = threading.Thread(target=httpd.serve_forever, daemon=True)

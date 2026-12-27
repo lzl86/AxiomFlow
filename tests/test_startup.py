@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import urllib.request
 
 import server
@@ -32,6 +33,21 @@ class StartupTests(unittest.TestCase):
             finally:
                 child.terminate()
                 child.wait(timeout=10)
+
+    def test_ephemeral_http_port_retries_browser_blocked_assignment(self):
+        blocked = Mock(server_port=1719)
+        ready = Mock(server_port=45447)
+        with patch.object(server, "ThreadingHTTPServer", side_effect=[blocked, ready]) as bind:
+            self.assertIs(server.browser_server(0), ready)
+        self.assertEqual(bind.call_count, 2)
+        blocked.server_close.assert_called_once_with()
+        ready.server_close.assert_not_called()
+
+    def test_explicit_port_is_never_silently_changed(self):
+        with patch.object(server, "ThreadingHTTPServer", side_effect=OSError("in use")) as bind:
+            with self.assertRaisesRegex(OSError, "in use"):
+                server.browser_server(8765)
+        bind.assert_called_once_with(("127.0.0.1", 8765), server.ThoughtDAGHandler)
 
     def test_custom_root_is_empty_and_restart_preserves_data(self):
         with self.app() as url:
