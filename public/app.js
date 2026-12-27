@@ -2642,11 +2642,32 @@ function setupPdfControls() {
   }
   zoomIn.onclick = () => resizePdf(1.15);
   zoomOut.onclick = () => resizePdf(1 / 1.15);
-  new ResizeObserver(() => {
+  // Replacing the text layer destroys the browser's Range. Finish a drag or
+  // annotation first, then fit the latest viewport once the selection clears.
+  let resizeDeferred = false;
+  function scheduleFit() {
     clearTimeout(resizePdfTimer);
+    resizeDeferred = false;
     if (!pdfPages || !view.clientWidth || Math.abs(view.clientWidth - pdfPages.width) < 2) return;
-    resizePdfTimer = setTimeout(() => resizePdf(), 150);
-  }).observe(view);
+    resizePdfTimer = setTimeout(() => {
+      const selection = window.getSelection();
+      const selected = selection?.rangeCount && !selection.isCollapsed && view.contains(selection.anchorNode);
+      if (view.matches(':active') || selected) {
+        resizeDeferred = true;
+        if (selected && document.getElementById('reader-annotation-toolbar').offsetWidth) {
+          showReaderAnnotationToolbar(selection.getRangeAt(0).getBoundingClientRect());
+        }
+        return;
+      }
+      resizePdf();
+    }, 150);
+  }
+  new ResizeObserver(scheduleFit).observe(view);
+  for (const event of ['selectionchange', 'pointerup', 'pointercancel']) {
+    document.addEventListener(event, () => {
+      if (resizeDeferred) scheduleFit();
+    });
+  }
 
   // 章节目录面板展开与收起
   const btnToggleOutline = document.getElementById('btn-toggle-outline');
@@ -4507,25 +4528,15 @@ function setupEventListeners() {
   // ==========================================
   const PROVIDER_PRESETS = {
     localproxy: {
-      name: '本地反代',
+      name: '本地服务',
       api_base: 'http://127.0.0.1:8045/v1',
-      model: 'gemini-3.8-flash-high',
-      vision_model: 'gemini-3.8-flash-high',
-      hint: '服务商：本地 Antigravity 代理 · 自动探测本地端口，无需配置第三方 Key',
+      model: 'local-model',
+      vision_model: '',
+      hint: '请先启动本地 OpenAI 兼容服务，按实际配置填写接口地址、模型 ID 和可选密钥。',
       linkText: '',
       linkUrl: '#',
-      models: [
-        { id: 'gemini-3.8-flash-high', name: 'gemini-3.8-flash-high (Google 深度思考 · 推荐)' },
-        { id: 'gemini-3.1-pro', name: 'gemini-3.1-pro (长上下文/深度逻辑)' },
-        { id: 'gemini-2.5-flash', name: 'gemini-2.5-flash (极速响应)' },
-        { id: 'claude-3-5-sonnet-20241022', name: 'claude-3-5-sonnet (代码与系统架构)' },
-        { id: 'gpt-4o', name: 'gpt-4o (OpenAI 全模态旗舰)' }
-      ],
-      vision_models: [
-        { id: 'gemini-3.8-flash-high', name: 'gemini-3.8-flash-high (高精度 LaTeX 公式 OCR · 推荐)' },
-        { id: 'gemini-3.1-pro', name: 'gemini-3.1-pro (深度图表解析)' },
-        { id: 'gpt-4o', name: 'gpt-4o (视觉解析)' }
-      ]
+      models: [{ id: 'local-model', name: 'local-model（示例 ID）' }],
+      vision_models: []
     },
     siliconflow: {
       name: '硅基流动',
@@ -4688,25 +4699,37 @@ function setupEventListeners() {
   });
 
   let currentActiveProvider = 'localproxy';
+  const visionSelect = document.getElementById('cfg-vision-model-select');
+  const customVisionBox = document.getElementById('cfg-custom-vision-model-box');
+  const customVisionInput = document.getElementById('cfg-custom-vision-model-input');
+  const customVisionOption = new Option('手动输入视觉模型 ID…', '__custom__');
+
+  function selectedVisionModel() {
+    return customVisionOption.selected ? customVisionInput.value.trim() : visionSelect.value;
+  }
+
+  visionSelect.addEventListener('change', () => {
+    customVisionBox.hidden = !customVisionOption.selected;
+    if (!customVisionBox.hidden) customVisionInput.focus();
+  });
 
   // 专属服务商模型下拉渲染引擎
   function populateModelOptions(pKey, targetModel, targetVision, fetchedOnlineModels = null) {
     const preset = PROVIDER_PRESETS[pKey] || PROVIDER_PRESETS.localproxy;
     const modelSelect = document.getElementById('cfg-model-select');
-    const visionSelect = document.getElementById('cfg-vision-model-select');
     const modelBadge = document.getElementById('cfg-model-badge');
     const customBox = document.getElementById('cfg-custom-model-box');
     const customInput = document.getElementById('cfg-custom-model-input');
 
     if (modelBadge) {
-      modelBadge.innerText = `${preset.name} 专属模型库`;
+      modelBadge.innerText = pKey === 'localproxy' ? '本地服务' : `${preset.name} 专属模型库`;
     }
 
     if (modelSelect) {
       let html = '';
       
       // 1. 服务商专属官方推荐模型
-      html += `<optgroup label="${preset.name} 推荐模型">`;
+      html += `<optgroup label="${preset.name} 预设模型">`;
       (preset.models || []).forEach(m => {
         html += `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`;
       });
@@ -4748,6 +4771,7 @@ function setupEventListeners() {
     }
 
     if (visionSelect) {
+      const keepEditing = fetchedOnlineModels && customVisionOption.selected;
       let vHtml = `<option value="">使用主模型（需支持图片输入）</option>`;
       if (preset.vision_models && preset.vision_models.length > 0) {
         vHtml += `<optgroup label="${preset.name} 推荐多模态视觉">`;
@@ -4767,7 +4791,14 @@ function setupEventListeners() {
           available.add(id);
         }
       }
-      visionSelect.value = vision;
+      visionSelect.add(customVisionOption);
+      if (keepEditing) {
+        customVisionOption.selected = true;
+      } else {
+        customVisionInput.value = vision;
+        visionSelect.value = vision;
+      }
+      customVisionBox.hidden = !customVisionOption.selected;
     }
   }
 
@@ -5012,7 +5043,7 @@ function setupEventListeners() {
         if (revision !== settingsRevision) return;
         if (data.ok && data.models && data.models.length > 0) {
           const curModel = selectedModel();
-          const curVision = document.getElementById('cfg-vision-model-select')?.value ?? currentConfig.vision_model;
+          const curVision = selectedVisionModel();
           populateModelOptions(currentActiveProvider, curModel, curVision, data.models);
           updateStatus(`探测成功，已拉取 ${data.models.length} 个在线模型`);
         } else {
@@ -5109,7 +5140,7 @@ function setupEventListeners() {
     resetKeyInput();
 
     // 动态渲染专属模型
-    const model = currentConfig.model || 'gemini-3.8-flash-high';
+    const model = currentConfig.model || PROVIDER_PRESETS.localproxy.model;
     const vision = currentConfig.vision_model || '';
     populateModelOptions(matchedPKey, model, vision);
 
@@ -5148,7 +5179,7 @@ function setupEventListeners() {
     const model = selectedModel();
     if (!model) return alert('请填写主模型名称');
     if (!api_base) return alert('请填写接口基址');
-    const vision_model = (document.getElementById('cfg-vision-model-select')?.value || '').trim();
+    const vision_model = selectedVisionModel();
     const temperature = parseFloat(tempSlider?.value || '0.3');
     const payload = { api_base, model, vision_model, temperature, ...keyUpdate() };
     const revision = settingsRevision;

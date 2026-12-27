@@ -187,6 +187,63 @@ class BrowserConfigTests(unittest.TestCase):
         self.assertFalse(server.get_config()["provider_keys"])
         self.assertIsNone(page.evaluate("localStorage.getItem('axiomflow_provider_keys')"))
 
+    def test_manual_vision_model_without_discovery_and_blank_fallback(self):
+        page = self.page
+        self.open_page()
+        page.locator("#btn-open-settings").click()
+        page.locator("[data-provider=localproxy]").click()
+        expect(page.locator("#cfg-api-base")).to_have_value("http://127.0.0.1:8045/v1")
+        expect(page.locator("#cfg-model-select")).to_have_value("local-model")
+        vision = page.locator("#cfg-vision-model-select")
+        manual = page.locator("#cfg-custom-vision-model-input")
+        expect(vision).to_have_value("")
+        expect(manual).to_be_hidden()
+        vision.select_option("__custom__")
+        manual.fill("  local/vision-v2  ")
+        page.route("**/api/fetch-models", lambda route: route.fulfill(
+            json={"ok": False, "error": "GET /models unavailable"}))
+        page.once("dialog", lambda dialog: dialog.accept())
+        with page.expect_event("dialog"):
+            page.locator("#btn-fetch-models").click()
+        expect(manual).to_have_value("  local/vision-v2  ")
+        page.locator("#btn-save-settings").click()
+        expect(page.locator("#settings-modal")).to_be_hidden()
+        self.assertEqual(server.get_config()["vision_model"], "local/vision-v2")
+
+        self.open_page()
+        page.locator("#btn-open-settings").click()
+        expect(vision).to_have_value("local/vision-v2")
+        vision.select_option("__custom__")
+        expect(manual).to_have_value("local/vision-v2")
+        manual.fill("  ")
+        page.locator("#btn-save-settings").click()
+        expect(page.locator("#settings-modal")).to_be_hidden()
+        self.assertEqual(server.get_config()["vision_model"], "")
+        self.assertEqual(server.get_config()["model"], "local-model")
+        page.locator("#btn-open-settings").click()
+        expect(vision).to_have_value("")
+        expect(manual).to_be_hidden()
+
+    def test_online_vision_list_preserves_manual_edit_and_selected_option_wins(self):
+        page = self.page
+        self.open_page()
+        page.locator("#btn-open-settings").click()
+        vision = page.locator("#cfg-vision-model-select")
+        manual = page.locator("#cfg-custom-vision-model-input")
+        vision.select_option("__custom__")
+        manual.fill("custom-vision")
+        page.route("**/api/fetch-models", lambda route: route.fulfill(
+            json={"ok": True, "models": ["online-vision"]}))
+        page.locator("#btn-fetch-models").click()
+        expect(vision.locator("option[value=online-vision]")).to_have_count(1)
+        expect(manual).to_be_visible()
+        expect(manual).to_have_value("custom-vision")
+        vision.select_option("online-vision")
+        expect(manual).to_be_hidden()
+        page.locator("#btn-save-settings").click()
+        expect(page.locator("#settings-modal")).to_be_hidden()
+        self.assertEqual(server.get_config()["vision_model"], "online-vision")
+
     def test_local_pdf_worker_and_fallback_outline(self):
         page = self.page
         self.open_page()
