@@ -10,13 +10,13 @@ import urllib.error
 import urllib.parse
 from pathlib import Path
 import uuid
-from session_store import SessionError, SessionStore, node_by_id
+from session_store import SessionError, SessionStore, node_by_id, workspace_lock
 from graph_validation import generation_context
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
 from config_store import (
-    ConfigError, open_model, provider_credentials, public_config,
+    ConfigError, DEFAULT_CONFIG, open_model, provider_credentials, public_config,
     read_config, sanitize_api_base, save_config,
 )
 
@@ -31,12 +31,11 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else int(os.environ.get("PORT", 8765))
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
-MATERIALS_DIR = PUBLIC_DIR / "materials"
-CONFIG_FILE = Path(os.environ.get("AXIOMFLOW_DATA_DIR", BASE_DIR)) / "config.json"
-DATA_DIR = Path(os.environ.get("AXIOMFLOW_DATA_DIR", BASE_DIR / ".axiomflow"))
-SESSIONS = SessionStore(DATA_DIR / "sessions", BASE_DIR)
-
-MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
+CUSTOM_DATA = os.environ.get("AXIOMFLOW_DATA_DIR")
+DATA_DIR = Path(CUSTOM_DATA).resolve() if CUSTOM_DATA else BASE_DIR / ".axiomflow"
+MATERIALS_DIR = (DATA_DIR if CUSTOM_DATA else PUBLIC_DIR) / "materials"
+CONFIG_FILE = (DATA_DIR if CUSTOM_DATA else BASE_DIR) / "config.json"
+SESSIONS = SessionStore(DATA_DIR / "sessions", None if CUSTOM_DATA else BASE_DIR)
 
 def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
     """深度解析 API 与反向代理异常，提供人类可读的学术级诊断建议"""
@@ -112,36 +111,9 @@ def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
     return res
 
 def resolve_vision_model(conf):
-    """
-    智能解析多模态视觉模型 (双引擎分发):
-    1. 若显式配置了 vision_model, 优先采用;
-    2. 若主模型本身具备视觉多模态能力 (Gemini, GPT-4o, Claude 等), 沿用主模型;
-    3. 若主模型为纯文本推理模型 (DeepSeek-V4 Pro, DeepSeek-R1, Qwen3.8-Max 等),
-       按当前 api_base 智能路由至服务商最佳视觉多模态模型 (Qwen2.5-VL-72B / qwen-vl-max / Gemini 3.8 Flash).
-    """
-    vision_model = conf.get("vision_model", "").strip() if conf.get("vision_model") else ""
-    if vision_model:
-        return vision_model
-    
-    main_model = conf.get("model", "deepseek-ai/DeepSeek-V4-Pro").strip()
-    main_lower = main_model.lower()
-    
-    # 判断主模型是否具备原生视觉多模态能力
-    is_vision_capable = any(k in main_lower for k in ["gemini", "gpt-4o", "gpt-4.5", "claude-3", "claude-opus", "vl", "vision", "omni", "4v"])
-    is_pure_text_reasoner = any(k in main_lower for k in ["r1", "reasoner", "deepseek-chat", "v4-pro", "deepseek-v3", "deepseek-v4", "qwen3.8-max", "qwen-max", "qwen-plus"])
-    
-    if is_vision_capable and not is_pure_text_reasoner:
-        return main_model
-    
-    api_base = conf.get("api_base", "").lower()
-    if "siliconflow" in api_base:
-        return "Qwen/Qwen2.5-VL-72B-Instruct"
-    elif "dashscope" in api_base or "aliyuncs" in api_base:
-        return "qwen-vl-max"
-    elif "openai.com" in api_base:
-        return "gpt-4o"
-    else:
-        return "gemini-3.8-flash-high"
+    """Use only an explicitly selected vision model or the configured main model."""
+    return (conf.get("vision_model") or "").strip() or conf["model"]
+
 
 def get_config():
     return read_config(CONFIG_FILE)
@@ -169,6 +141,22 @@ def _json_object(body):
 class ThoughtDAGHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(PUBLIC_DIR), **kwargs)
+
+    def translate_path(self, path):
+        public = Path(super().translate_path(path))
+        relative = public.relative_to(PUBLIC_DIR)
+        if relative.parts and relative.parts[0].lower() == "materials":
+            if len(relative.parts) == 2:
+                try:
+                    return str(evidence.material_path(MATERIALS_DIR, relative.name))
+                except ValueError:
+                    pass
+            return str(PUBLIC_DIR / ".unavailable-material")
+        return str(public)
+
+    def list_directory(self, path):
+        self.send_error(404)
+        return None
 
     def parse_request(self):
         if not super().parse_request():
@@ -367,14 +355,16 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             api_base = ""
             model = ""
             try:
-                req_data = json.loads(post_data.decode("utf-8"))
+                req_data = _json_object(post_data)
                 node_id = req_data.get("nodeId")
                 prompt = req_data.get("prompt", "")
+                if not isinstance(prompt, str):
+                    raise SessionError("提示词必须为文本。")
                 neighborhood_context = req_data.get("neighborhood_context")
                 source_anchor = req_data.get("source_anchor")
                 conf = get_config()
-                model = req_data.get("model") or conf.get("model", "deepseek-ai/DeepSeek-V4-Pro")
-                api_base = sanitize_api_base(conf.get("api_base", "https://api.siliconflow.cn/v1"))
+                model = req_data.get("model") or conf.get("model", DEFAULT_CONFIG["model"])
+                api_base = sanitize_api_base(conf["api_base"])
                 api_key = conf.get("api_key", "").strip()
                 temp = conf.get("temperature", 0.3)
                 req_session_id = req_data.get("sessionId")
@@ -393,6 +383,8 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     raise SessionError(str(exc)) from exc
                 if source_anchor:
                     prompt += evidence.evidence_prompt(source_anchor)
+                if re.search(r"data:image/[^,\s]*;base64,", prompt, re.IGNORECASE):
+                    raise SessionError("文字推演不能包含图片编码，请先将截图转录为文本。")
 
                 chat_url = f"{api_base}/chat/completions"
                 is_micro_systems = "### 【底层源码与硬件探针公理实证" in prompt or (
@@ -451,10 +443,14 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                             or node.get("status") != original.get("status")):
                         raise SessionError("生成期间问题、上游证据或答案已变化，未覆盖新内容。", 409)
                     node.update(response=answer_text, status="done")
+                    node["generation"] = {
+                        "model": model, "timestamp": time.time_ns() // 1_000_000,
+                        "userCharacters": len(prompt), "systemCharacters": len(sys_prompt),
+                    }
                     if source_anchor:
                         node["source_anchor"] = source_anchor
 
-                _, version = self.sessions.mutate(req_session_id, complete)
+                _, version = self.sessions.mutate(req_session_id, complete, completed=node_id)
                 return self._json({"ok": True, "nodeId": node_id, "response": answer_text,
                                    "model": model, **version})
             except SessionError:
@@ -480,8 +476,10 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                     if not isinstance(answer, str) or not answer.strip():
                         raise SessionError("解答不能为空。")
                     node.update(status="done", response=answer)
+                    node["generation"] = {"model": "Bridge", "timestamp": time.time_ns() // 1_000_000}
 
-            _, version = self.sessions.mutate(data.get("sessionId"), update_node)
+            _, version = self.sessions.mutate(data.get("sessionId"), update_node,
+                                              completed=node_id if parsed.path == "/api/answer" else None)
             return self._json({"ok": True, "nodeId": node_id, **version})
 
         elif parsed.path == "/api/ocr-formula":
@@ -493,7 +491,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 citation = req_data.get("citation", "文献截框")
                 
                 conf = get_config()
-                api_base = sanitize_api_base(conf.get("api_base", "https://api.siliconflow.cn/v1"))
+                api_base = sanitize_api_base(conf["api_base"])
                 api_key = conf.get("api_key", "").strip()
                 # 智能解析视觉模型 (支持双引擎分发)
                 model = resolve_vision_model(conf)
@@ -681,9 +679,9 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                                 toc_text += f"\n--- 第 {p} 页 ---\n" + (reader.pages[p - 1].extract_text() or "")[:1500]
                         
                         conf = get_config()
-                        api_base = conf.get("api_base", "http://127.0.0.1:8046/v1")
+                        api_base = conf["api_base"]
                         api_key = conf.get("api_key", "")
-                        model = conf.get("model", "gemini-3.8-flash-high")
+                        model = conf["model"]
                         
                         toc_prompt = (
                             "你是一位资深学术文献分析专家。请从以下文献文本中精准提取出结构化章节大纲（包含章、节标题及对应物理页码）。\n"
@@ -750,15 +748,19 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
 
 
 def run_server():
-    init_sessions_storage()
-    server_address = ("127.0.0.1", PORT)
-    httpd = ThreadingHTTPServer(server_address, ThoughtDAGHandler)
-    print(f"[+] ThoughtDAG 多会话本地服务已就绪: http://localhost:{PORT}")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\n[-] 服务已停止。")
-        httpd.server_close()
+    with workspace_lock(DATA_DIR):
+        MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
+        init_sessions_storage()
+        with ThreadingHTTPServer(("127.0.0.1", PORT), ThoughtDAGHandler) as httpd:
+            print(f"AxiomFlow 已启动 http://127.0.0.1:{httpd.server_port}", flush=True)
+            print(f"课题目录 {SESSIONS.directory}", flush=True)
+            try:
+                httpd.serve_forever()
+            except KeyboardInterrupt:
+                print("\n服务已停止。")
 
 if __name__ == "__main__":
-    run_server()
+    try:
+        run_server()
+    except (SessionError, OSError) as exc:
+        sys.exit(f"AxiomFlow 无法启动，{exc}")

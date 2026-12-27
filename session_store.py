@@ -10,15 +10,35 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from graph_validation import validate_graph, validate_records
+from answer_history import inputs_by_node, invalidate_answers
 
 
 class SessionError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+@contextmanager
+def workspace_lock(directory):
+    """One writer process per data directory, released by the OS on exit."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".server.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SessionError("无法锁定数据目录。请关闭同一工作区的其他服务，或指定独立的 AXIOMFLOW_DATA_DIR。", 503) from exc
+        yield
 
 
 def atomic_write_json(path, data):
@@ -128,7 +148,14 @@ class SessionStore:
                 idx = _index_at(src / "index.json")
                 for entry in idx["sessions"]:
                     sid = entry["id"]
-                    graph = _read_graph(_session_path(src, sid))
+                    source = _session_path(src, sid)
+                    try:
+                        graph = _read_graph(source)
+                    except SessionError:
+                        # Keep its index entry so a missing or malformed legacy
+                        # session can be restored without hiding healthy ones.
+                        print(f"[!] {source.name} 无法导入，原件已保留。")
+                        continue
                     self._seed(sid, graph)
             else:
                 sid = "session_default"
@@ -224,8 +251,15 @@ class SessionStore:
                 raise SessionError("至少需要保留一个研究课题。")
             idx["sessions"].remove(entry)
             if idx["activeId"] == sid:
-                idx["activeId"] = idx["sessions"][0]["id"]
-                _read_graph(_session_path(self.directory, idx["activeId"]))
+                for candidate in idx["sessions"]:
+                    try:
+                        _read_graph(_session_path(self.directory, candidate["id"]))
+                    except SessionError:
+                        continue
+                    idx["activeId"] = candidate["id"]
+                    break
+                else:
+                    raise SessionError("其余课题均无法读取，请先新建课题或恢复其余课题。")
             atomic_write_json(self.index, idx)
             self._counts.pop(sid, None)
             try:
@@ -253,18 +287,20 @@ class SessionStore:
             if revision != file_version(path)["revision"]:
                 raise SessionError("课题已在其他位置更新，请合并改动。", 409)
             graph["project"] = entry["title"]
-            return self._write(path, graph)
+            return self._write(path, graph, inputs_by_node(_read_graph(path)))
 
-    def mutate(self, sid, change):
+    def mutate(self, sid, change, *, completed=None):
         """Apply a small edit to the newest data, independent of unrelated saves."""
         with self._lock:
             _, _, path = self._lookup(sid)
             graph = _read_graph(path)
+            before = inputs_by_node(graph)
             result = change(graph)
-            return result, self._write(path, graph)
+            return result, self._write(path, graph, before, completed)
 
     @staticmethod
-    def _write(path, graph):
+    def _write(path, graph, before, completed=None):
         validate_graph(graph)
+        stale = invalidate_answers(before, graph, completed)
         atomic_write_json(path, graph)
-        return file_version(path)
+        return {**file_version(path), "stale": stale}

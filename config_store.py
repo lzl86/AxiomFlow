@@ -11,10 +11,10 @@ from session_store import atomic_write_json
 
 DEFAULT_CONFIG = {
     "api_base": "http://127.0.0.1:8045/v1",
-    "api_key": "sk-antigravity",
-    "model": "gemini-3.8-flash-high",
-    "vision_model": "gemini-3.8-flash-high",
-    "temperature": 0.3,
+    "api_key": "",
+    "model": "local-model",
+    "vision_model": "",
+    "temperature": 0.3
 }
 PUBLIC_FIELDS = ("api_base", "model", "vision_model", "temperature")
 _lock = threading.RLock()

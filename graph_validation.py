@@ -3,6 +3,9 @@
 import json
 from graphlib import CycleError, TopologicalSorter
 from sys import float_info
+from urllib.parse import unquote
+
+from evidence import validate_material_name
 
 
 def _check_records(records, label):
@@ -28,10 +31,30 @@ def _is_number(value):
     return type(value) in (int, float) and -float_info.max <= value <= float_info.max
 
 
+def _check_material_url(url):
+    if not url:
+        return
+    if not url.startswith("/materials/") or "?" in url or "#" in url:
+        raise ValueError("文献必须指向本地资料库")
+    validate_material_name(unquote(url[len("/materials/"):], errors="strict"))
+
+
 def validate_records(graph):
     """Check renderable data on read, allowing legacy topology to be repaired."""
     if not isinstance(graph, dict):
         raise ValueError("图谱必须是对象")
+    _check_text(graph, ("project",))
+    doc = graph.get("activeDoc")
+    if doc is not None:
+        if not isinstance(doc, dict):
+            raise ValueError("当前阅读文献必须是对象")
+        _check_text(doc, ("name", "url", "title", "type", "drawerWidth"))
+        _check_material_url(doc.get("url"))
+        if "currentPage" in doc and (type(doc["currentPage"]) is not int or doc["currentPage"] < 1):
+            raise ValueError("阅读页码必须是正整数")
+        for key in ("scrollTop", "userScale"):
+            if doc.get(key) is not None and not _is_number(doc[key]):
+                raise ValueError("阅读进度和缩放必须是有限数值")
     _check_records(graph.get("nodes"), "节点")
     _check_records(graph.get("edges"), "连线")
     _check_records(graph.get("annotations", []), "批注")
@@ -39,7 +62,14 @@ def validate_records(graph):
     for node in graph["nodes"]:
         _check_text(node, ("kind", "title", "question", "response", "status", "excerpt",
                            "content", "citation", "code", "language", "location", "notes",
-                           "stack", "disassembly", "imageUrl", "tracer", "annotation_note"))
+                           "stack", "disassembly", "imageUrl", "tracer", "annotation_note",
+                           "ocrStatus", "ocrModel", "ocrDraft", "ocrDraftModel"))
+        source = node.get("ocrSource")
+        if source is not None:
+            if not isinstance(source, dict) or not isinstance(source.get("doc_name"), str):
+                raise ValueError("切片出处必须包含文档名")
+            if type(source.get("target_page")) is not int or source["target_page"] < 1:
+                raise ValueError("切片页码必须是正整数")
         for key in ("x", "y", "width"):
             if key in node and not _is_number(node[key]):
                 raise ValueError(f"节点 {key} 必须是有限数值")
@@ -60,6 +90,7 @@ def validate_records(graph):
     for ann in graph.get("annotations", []):
         # Some older notes predate docUrl and may have no highlight geometry.
         _check_text(ann, ("docUrl", "docTitle", "text", "note", "status"))
+        _check_material_url(ann.get("docUrl"))
         if "page" in ann and (type(ann["page"]) is not int or ann["page"] < 1):
             raise ValueError("批注页码必须是正整数")
         rects = ann.get("rects", [])
@@ -99,7 +130,7 @@ def validate_graph(graph):
 GENERATION_FIELDS = (
     "id", "kind", "title", "question", "excerpt", "content", "citation", "code",
     "language", "location", "registers", "disassembly", "stack", "notes",
-    "source_anchor", "annotation_note", "annotation_ref",
+    "source_anchor", "annotation_note", "annotation_ref", "ocrStatus", "ocrModel", "ocrSource",
 )
 
 

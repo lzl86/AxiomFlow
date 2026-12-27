@@ -24,7 +24,7 @@ class GraphValidationTests(unittest.TestCase):
         graph["edges"].append({"id": "ref", "source": "0", "target": "3", "kind": "dashed"})
         snapshot = generation_context(graph, "3")
         self.assertEqual([row[0]["id"] for row in json.loads(snapshot)], ["0", "1", "2", "3"])
-        graph["nodes"][0].update(x=99, width=640, isWrap=True)
+        graph["nodes"][0].update(x=99, width=640, isWrap=True, ocrDraft="unaccepted")
         graph["nodes"][3].update(response="new output", status="done")
         graph["nodes"][4]["question"] = "unrelated"
         graph["nodes"].reverse()
@@ -32,6 +32,9 @@ class GraphValidationTests(unittest.TestCase):
         graph["nodes"].reverse()
         for change in [
             lambda g: g["nodes"][0].update(excerpt="new"),
+            lambda g: g["nodes"][0].update(ocrStatus="manual"),
+            lambda g: g["nodes"][0].update(ocrModel="vision"),
+            lambda g: g["nodes"][0].update(ocrSource={"doc_name": "paper.pdf", "target_page": 1}),
             lambda g: g["nodes"][1].update(response="new"),
             lambda g: g["nodes"][1]["source_anchor"].update(excerpt="new"),
             lambda g: g["nodes"][3].update(question="new"),
@@ -110,7 +113,9 @@ class GraphValidationTests(unittest.TestCase):
                     validate_records(graph)
                 self.assertEqual(graph, before)
         for bad in ({"x": False}, {"y": float("inf")}, {"width": float("nan")},
-                    {"title": {}}, {"source_anchor": []}, {"source_anchor": {"excerpt": []}}):
+                    {"title": {}}, {"source_anchor": []}, {"source_anchor": {"excerpt": []}},
+                    {"ocrModel": {}}, {"ocrSource": []}, {"ocrDraft": 1},
+                    {"ocrSource": {"doc_name": "paper.pdf", "target_page": False}}):
             with self.subTest(node=bad), self.assertRaises(ValueError):
                 validate_records({"nodes": [{"id": "q", **bad}], "edges": []})
         for bad in ({"text": 42}, {"note": {}}, {"rects": None}, {"rects": [None]},

@@ -25,7 +25,7 @@ def material_info(path):
     }
 
 
-def _filename(value):
+def validate_material_name(value):
     name = value.strip() if isinstance(value, str) else ""
     if (not name or name.startswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
             or re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])\s*\.", name, re.I)):
@@ -37,17 +37,17 @@ def _filename(value):
 
 def material_path(directory, doc_name):
     # Prefer the literal filename, including percent signs. Older URLs may be encoded.
-    name = _filename(doc_name)
+    name = validate_material_name(doc_name)
     path = directory / name
     if not path.exists() and "%" in name:
-        path = directory / _filename(unquote(name))
+        path = directory / validate_material_name(unquote(name))
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise ValueError(f"找不到原文《{name}》，请恢复文件后重试")
     return path
 
 
 def save_upload(directory, filename, encoded):
-    path = directory / _filename(filename)
+    path = directory / validate_material_name(filename)
     if not isinstance(encoded, str) or not encoded:
         raise ValueError("上传的文献不能为空")
     if len(encoded) > (MAX_UPLOAD_BYTES + 2) // 3 * 4:
@@ -180,7 +180,7 @@ def resolve_anchor(directory, anchor, context=None):
     ):
         raise ValueError("文献切片与引用来源不一致")
     source = {**(context or {}), **(anchor or {})}
-    name = _filename(source.get("doc_name"))
+    name = validate_material_name(source.get("doc_name"))
     page = int(source.get("target_page") or 0)
     if page < 1:
         raise ValueError("文献引用缺少有效的目标页码")

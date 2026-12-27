@@ -72,6 +72,17 @@ class StoreTests(unittest.TestCase):
             self.store.delete("session_default")
         self.assertEqual(len(self.store.list_sessions()["sessions"]), 1)
 
+    def test_deleting_active_requires_a_readable_successor(self):
+        self.store.initialize()
+        broken = self.store.create("损坏")["activeId"]
+        active = self.store.create("临时课题")["activeId"]
+        (self.store.directory / (broken + ".json")).write_text("{", encoding="utf8")
+        result = self.store.delete(active)
+        self.assertEqual(result["activeId"], "session_default")
+        with self.assertRaises(SessionError):
+            self.store.delete("session_default")
+        self.assertEqual(self.store.read(None)[0], "session_default")
+
     def test_parallel_updates_apply_to_latest_graph(self):
         self.store.initialize()
 
@@ -82,6 +93,35 @@ class StoreTests(unittest.TestCase):
             list(executor.map(add, range(32)))
         self.assertEqual(len(self.store.read(None)[1]["nodes"]), 32)
         self.assertEqual(self.store.list_sessions()["sessions"][0]["nodeCount"], 32)
+
+    def test_invalidated_answers_remain_readable_but_do_not_propagate(self):
+        self.store.initialize()
+        graph = {
+            "nodes": [
+                {"id": "evidence", "excerpt": "Original", "kind": "material"},
+                *[{"id": key, "response": "record", "status": "done"}
+                  for key in ("a", "b", "c", "independent")],
+            ],
+            "edges": [
+                {"id": "e1", "source": "evidence", "target": "a"},
+                {"id": "e2", "source": "a", "target": "b", "kind": "dashed"},
+                {"id": "e3", "source": "b", "target": "c"},
+            ],
+        }
+        sid = self.store.create("branch", graph)["activeId"]
+        _, version = self.store.mutate(sid, lambda g: g["nodes"][0].update(x=55))
+        self.assertEqual(version["stale"], [])
+        _, graph, version = self.store.read(sid)
+        graph["nodes"][0]["excerpt"] = "Revision"
+        result = self.store.save(sid, graph, version["revision"])
+        self.assertEqual(result["stale"], ["a", "b", "c"])
+        _, graph, _ = self.store.read(sid)
+        self.assertEqual(graph["nodes"][1]["response"], "record")
+        self.assertEqual(graph["nodes"][-1]["status"], "done")
+        self.store.mutate(sid, lambda g: g["nodes"][1].update(status="done"), completed="a")
+        _, graph, _ = self.store.read(sid)
+        self.assertEqual(graph["nodes"][1]["status"], "done")
+        self.assertEqual(graph["nodes"][2]["status"], "stale")
 
 
 class QuietHandler(server.ThoughtDAGHandler):
@@ -156,6 +196,21 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["response"], "A")
         self.assertEqual(self.request("/api/graph")[0]["nodes"], [])
 
+    def test_text_generation_rejects_images_and_bad_prompts(self):
+        with patch.object(server, "get_config", return_value=server.DEFAULT_CONFIG), \
+                patch.object(server, "open_model") as send:
+            for prompt in ([], "OCR: DATA:image/png;base64,eHl6"):
+                self.request("/api/generate", {"nodeId": self.node, "sessionId": self.sid,
+                                               "prompt": prompt}, status=400)
+            send.assert_not_called()
+
+    def test_defaults_and_vision_follow_explicit_settings(self):
+        example = Path(server.BASE_DIR, "config.example.json")
+        self.assertEqual(json.loads(example.read_text(encoding="utf8")), server.DEFAULT_CONFIG)
+        conf = dict(server.DEFAULT_CONFIG, model="my-model")
+        self.assertEqual(server.resolve_vision_model(conf), "my-model")
+        self.assertEqual(server.resolve_vision_model(dict(conf, vision_model="custom-vl")), "custom-vl")
+
     def test_generation_rechecks_inputs_but_allows_layout_changes(self):
         def seed(graph):
             graph["nodes"].append({"id": "source", "kind": "material", "excerpt": "before"})
@@ -179,9 +234,15 @@ class ApiTests(unittest.TestCase):
         perform(lambda graph: graph["nodes"][0].update(x=100), 200)
         node = self.request(self.graph_url)[0]["nodes"][0]
         self.assertEqual((node["response"], node["x"]), ("Result", 100))
+        self.assertEqual(node["generation"]["userCharacters"], len(payload["prompt"]))
+        self.assertGreater(node["generation"]["systemCharacters"], 0)
 
     def test_copy_recovery_validates_before_creating_anything(self):
         self.request("/api/sessions/new", {"title": "invalid", "graph": {}}, status=400)
+        for doc in ([], {"url": "/api/graph"}, {"url": "/materials/..%2Fpaper.md"},
+                    {"currentPage": 0}, {"userScale": "broken"}):
+            graph = {"nodes": [], "edges": [], "activeDoc": doc}
+            self.request("/api/sessions/new", {"title": "invalid", "graph": graph}, status=400)
         self.assertEqual(len(self.httpd.sessions.list_sessions()["sessions"]), 2)
         graph = self.request(self.graph_url)[0]
         graph["nodes"][0]["question"] = "local only"
