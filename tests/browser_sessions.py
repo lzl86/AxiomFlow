@@ -196,6 +196,23 @@ class SessionBrowserTests(unittest.TestCase):
         expect(self.page.locator("#save-error")).to_have_count(0)
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "Retained")
 
+    def test_remote_title_merges_into_inspector_while_typing_question(self):
+        field = self.inspect()
+        field.focus()
+        self.store.mutate(self.a, lambda graph: graph["nodes"][0].update(title="Remote title"))
+        with self.saved():
+            field.fill("Local question")
+            field.evaluate("el => el.setSelectionRange(1, 4)")
+        expect(self.page.locator('.node[data-id="q"] .node-title')).to_have_text("Remote title")
+        title = self.page.locator("#node-edit-title")
+        expect(title).to_have_value("Remote title")
+        expect(field).to_be_focused()
+        self.assertEqual(field.evaluate("el => [el.selectionStart, el.selectionEnd]"), [1, 4])
+        with self.saved():
+            title.press("End")
+            title.press_sequentially(" + local")
+        self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["title"], "Remote title + local")
+
     def test_remote_edit_produces_recoverable_conflict(self):
         field = self.inspect()
         field.focus()

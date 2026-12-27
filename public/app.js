@@ -264,11 +264,7 @@ function acceptWorkspaceUpdate(session, { invalidated = false } = {}) {
   if (!graph.nodes.some(n => n.id === selectedNodeId)) selectedNodeId = null;
   renderNodes();
   requestAnimationFrame(() => renderEdges());
-  if (!document.activeElement?.closest('#inspector-content input, #inspector-content textarea')) {
-    updateContextInspector();
-  } else {
-    syncGenerationControls();
-  }
+  updateContextInspector(true);
   if (previousDoc !== graph.activeDoc?.url) {
     restoreSessionActiveDoc();
   } else {
@@ -1010,8 +1006,37 @@ function syncGenerationControls() {
   if (history) history.innerHTML = answerHistory(node);
 }
 
+// After a three-way merge the focused field may still be live while a sibling
+// field changed remotely. Preserve the editor and refresh the rest together.
+function renderInspector(container, html, preserveEditor) {
+  const editor = document.activeElement;
+  if (!preserveEditor || !container.contains(editor) || !editor.matches('input[id],textarea[id]')) {
+    container.innerHTML = html;
+    return;
+  }
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const next = template.content.getElementById(editor.id);
+  const old = Array.from(container.childNodes);
+  const top = container.scrollTop;
+  const { selectionStart, selectionEnd, selectionDirection } = editor;
+  const value = editor.id === 'node-edit-title' ? editor.value.trim() || '未命名课题' : editor.value;
+  container.append(template.content);
+  if (next && next.value === value && next.parentNode.moveBefore) {
+    // An atomic move keeps native undo history, focus and IME composition.
+    next.parentNode.moveBefore(editor, next);
+    next.remove();
+  }
+  old.forEach(child => child.remove());
+  if (next?.isConnected) {
+    next.focus({ preventScroll: true });
+    if (selectionStart != null) next.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  }
+  container.scrollTop = top;
+}
+
 // 更新上下文审查器面板
-function updateContextInspector() {
+function updateContextInspector(preserveEditor = false) {
   const node = graph.nodes.find(n => n.id === selectedNodeId);
   const container = document.getElementById('inspector-content');
   if (!node) {
@@ -1028,7 +1053,7 @@ function updateContextInspector() {
   }
   const compiled = compilePrompt(partition);
 
-  container.innerHTML = `
+  renderInspector(container, `
     <!-- 节点即时输入/编辑区 -->
     <div style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
@@ -1169,7 +1194,7 @@ function updateContextInspector() {
       </summary>
       <div class="prompt-preview-box" style="margin-top: 8px; max-height: 150px;">${escapeHtml(compiled.fullText)}</div>
     </details>
-  `;
+  `, preserveEditor);
 
   // 标题实时编辑联动
   const titleInput = document.getElementById('node-edit-title');
