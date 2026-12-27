@@ -26,7 +26,7 @@ const STEPS = [
   {
     id: 0,
     title: "Step 0: 初始冷状态 (Cold Cache)",
-    code: "// 系统启动 / 进程首次加载\\n// Cache 处于冷态，所有组的有效位 Valid 均为 0",
+    code: "// 系统启动 / 进程首次加载\n// Cache 处于冷态，所有组的有效位 Valid 均为 0",
     summary: "初始状态下，Cache 中的所有槽位均未缓存任何物理内存数据。有效位 Valid 全部为 0，Tag 尚未绑定。",
     address: { hex: "0x00", tag: "0x0", set: "0", offset: "0" },
     fsm: { state: "INVALID", label: "COLD", theme: "slate" },
@@ -40,7 +40,7 @@ const STEPS = [
   {
     id: 1,
     title: "Step 1: 首次访问 0x34 (冷缺失 Cold Miss)",
-    code: "movb 0x34, %al  // 读取内存物理地址 0x34\\n// 0x34 = 0011 01 00 (Tag: 3, Set: 1, Offset: 0)",
+    code: "movb 0x34, %al  // 读取内存物理地址 0x34\n// 0x34 = 0011 01 00 (Tag: 3, Set: 1, Offset: 0)",
     summary: "硬件解码地址：Set Index = 1，检查组 1。发现 Valid = 0，判定为【冷不命中 (Cold Miss)】。CPU 暂停并向内存总线发起块加载，将内存 [0x34~0x37] 载入组 1，置 Valid = 1，Tag = 0x3。",
     address: { hex: "0x34", tag: "0x3", set: "1", offset: "0" },
     fsm: { state: "MISS", label: "COLD MISS", theme: "red" },
@@ -54,7 +54,7 @@ const STEPS = [
   {
     id: 2,
     title: "Step 2: 空间局部性命中 0x35 (命中 Cache Hit)",
-    code: "movb 0x35, %bl  // 读取临近地址 0x35\\n// 0x35 = 0011 01 01 (Tag: 3, Set: 1, Offset: 1)",
+    code: "movb 0x35, %bl  // 读取临近地址 0x35\n// 0x35 = 0011 01 01 (Tag: 3, Set: 1, Offset: 1)",
     summary: "解码地址：Set Index = 1，检查组 1。发现 Valid = 1 且 Tag 匹配 (0x3 == 0x3)，判定为【缓存命中 (Cache Hit)】！直接从 Cache 偏移 1 处瞬时读取字节，零内存等待开销！",
     address: { hex: "0x35", tag: "0x3", set: "1", offset: "1" },
     fsm: { state: "HIT", label: "CACHE HIT", theme: "emerald" },
@@ -68,7 +68,7 @@ const STEPS = [
   {
     id: 3,
     title: "Step 3: 访问 0x74 (冲突缺失与驱逐 Conflict Miss)",
-    code: "movb 0x74, %cl  // 读取冲突地址 0x74\\n// 0x74 = 0111 01 00 (Tag: 7, Set: 1, Offset: 0)",
+    code: "movb 0x74, %cl  // 读取冲突地址 0x74\n// 0x74 = 0111 01 00 (Tag: 7, Set: 1, Offset: 0)",
     summary: "解码地址：Set Index = 1，检查组 1。Valid = 1，但 Tag 不匹配 (0x7 != 0x3)！在直接映射 Cache 中，组 1 仅能容纳 1 行，必须强制驱逐原有 0x3 块，替换为 0x7 块！",
     address: { hex: "0x74", tag: "0x7", set: "1", offset: "0" },
     fsm: { state: "MISS", label: "CONFLICT MISS", theme: "amber" },

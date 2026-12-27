@@ -1,0 +1,46 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.11"
+            node: "22"
+            requirements: requirements.txt
+            browser: ""
+          - os: windows-2025
+            python: "3.14"
+            node: "24"
+            requirements: requirements-test.txt
+            browser: msedge
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: python -m pip install -r ${{ matrix.requirements }}
+      - if: matrix.browser == ''
+        run: python scripts/check.py
+      - if: matrix.browser != ''
+        env:
+          AXIOMFLOW_BROWSER: ${{ matrix.browser }}
+        run: python scripts/check.py --browser

@@ -6,7 +6,8 @@ AxiomFlow Zero-Build Explorable Tracer Scaffold Generator
 """
 
 import sys
-import os
+import json
+import re
 import argparse
 from pathlib import Path
 
@@ -19,9 +20,6 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
         pass
 
 TRACER_TEMPLATE = """/**
- * {title}
- * {subtitle}
- *
  * 基于 AxiomFlow Tracer Runtime & System Primitives 驱动
  * 纯原生 ES Module 规范，零构建开箱即用。
  */
@@ -80,8 +78,8 @@ const STEPS = [
 
 export const mountTracer = createSteppedTracer({{
   id: '{tracer_id}',
-  title: '{title}',
-  subtitle: '{subtitle}',
+  title: escapeHtml({title}),
+  subtitle: escapeHtml({subtitle}),
   steps: STEPS,
   whatIf: {{
     label: '反事实推演：异常/泄漏分支',
@@ -142,7 +140,9 @@ def main():
     parser.add_argument("--out-dir", default="public/tracers", help="输出目录 (默认 public/tracers)")
     args = parser.parse_args()
 
-    clean_name = args.name.lower().replace("-", "_").replace(".js", "")
+    clean_name = args.name.lower().removesuffix(".js").replace("-", "_")
+    if not re.fullmatch(r"\w+", clean_name):
+        parser.error("请输入模块名，输出路径请用 --out-dir 指定。")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -156,15 +156,15 @@ def main():
 
     content = TRACER_TEMPLATE.format(
         tracer_id=clean_name,
-        title=args.title,
-        subtitle=args.subtitle
+        title=json.dumps(args.title, ensure_ascii=False),
+        subtitle=json.dumps(args.subtitle, ensure_ascii=False)
     )
 
     with open(target_file, "w", encoding="utf-8") as f:
         f.write(content)
 
     print(f"[+] [OK] 成功生成微观沙盒模块: {target_file}")
-    print(f"[*] 可直接在前端通过 import('/tracers/{clean_name}.js') 原生挂载。")
+    print("[*] 将模块放入 public/tracers 后，打开微观沙盒卡片即可在列表中选择。")
     return 0
 
 if __name__ == "__main__":

@@ -371,8 +371,10 @@ export function createSteppedTracer(config) {
 
     // 键盘监听（聚焦或鼠标悬浮在卡片内时响应）
     const keyHandler = (e) => {
-      // 避免在文本输入框中按键时误触发
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.target?.isContentEditable || e.target?.closest?.('input, textarea, select')) return;
+      const focused = document.activeElement?.closest('.tr-root');
+      if (focused && focused !== root) return;
       if (!root.contains(document.activeElement) && !root.matches(':hover')) return;
 
       if (e.key === 'ArrowLeft') {
@@ -394,10 +396,12 @@ export function createSteppedTracer(config) {
     updateView();
 
     // 销毁钩子
-    return function unmount() {
+    function unmount() {
       stopAutoPlay();
       window.removeEventListener('keydown', keyHandler);
       container.innerHTML = '';
-    };
+    }
+    unmount.pause = stopAutoPlay;
+    return unmount;
   };
 }

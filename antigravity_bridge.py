@@ -23,7 +23,7 @@ import time
 import argparse
 import urllib.request
 import urllib.error
-from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 # Windows console encoding guard
 if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
@@ -33,31 +33,56 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-BASE_DIR = Path(__file__).resolve().parent
-GRAPH_FILE = BASE_DIR / "graph.json"
-DEFAULT_API_URL = "http://localhost:8765/api/probe/gdb-dump"
+DEFAULT_API_URL = f"http://127.0.0.1:{os.environ.get('PORT', '8765')}/api/probe/gdb-dump"
 
-def load_graph():
-    if not GRAPH_FILE.exists():
-        return {"nodes": [], "edges": []}
-    try:
-        with open(GRAPH_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"nodes": [], "edges": []}
 
-def save_graph(graph):
-    with open(GRAPH_FILE, "w", encoding="utf-8") as f:
-        json.dump(graph, f, ensure_ascii=False, indent=2)
+def workspace_url(api_url):
+    parts = urlsplit(api_url)
+    return f"{parts.scheme}://{parts.netloc}/api/"
 
-def list_status():
-    graph = load_graph()
+
+def resolve_session(api_url, session_id=None, *, writing=False):
+    if session_id is not None:
+        return session_id
+    with urllib.request.urlopen(workspace_url(api_url) + "sessions", timeout=10) as response:
+        index = json.load(response)
+    if writing and len(index["sessions"]) > 1:
+        raise ValueError("有多个课题，请用 --session 指定写入目标。")
+    return index["activeId"]
+
+
+def workspace_snapshot(api_url, session_id=None, *, writing=False):
+    """Resolve the active ID first, then read that exact session and its ETag together."""
+    url = workspace_url(api_url)
+    session_id = resolve_session(api_url, session_id, writing=writing)
+    query = urlencode({"sessionId": session_id})
+    with urllib.request.urlopen(url + "graph?" + query, timeout=10) as response:
+        revision = response.headers.get("ETag", "").strip('"')
+        if not revision:
+            raise ValueError("服务未返回课题版本号，请升级并重启服务。")
+        return session_id, revision, json.load(response)
+
+
+def workspace_request(api_url, session_id=None, *, answer=None):
+    """Use the running server as the sole authority for graph changes."""
+    if answer is None:
+        return workspace_snapshot(api_url, session_id)[2]
+    request = urllib.request.Request(
+        workspace_url(api_url) + "answer",
+        data=json.dumps(dict(answer, sessionId=session_id)).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def list_status(graph):
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
     print(f"[*] 当前画布共有 {len(nodes)} 个节点, {len(edges)} 条连线:")
     pending_count = 0
     for n in nodes:
-        status_flag = "[PENDING]" if n.get("status") == "pending" else "[OK]"
+        status_flag = {"pending": "[PENDING]", "stale": "[STALE]", "idle": "[IDLE]"}.get(n.get("status"), "[OK]")
         if n.get("status") == "pending":
             pending_count += 1
         kind = n.get('kind', 'node')
@@ -66,13 +91,14 @@ def list_status():
     if pending_count > 0:
         print(f"\n[!] 发现 {pending_count} 个等待解答的节点！")
     else:
-        print("\n[OK] 所有节点均已处理完成。")
+        print("\n[OK] 当前没有待办节点。")
 
-def get_pending():
-    graph = load_graph()
+def get_pending(graph, session_id, revision):
     for n in graph.get("nodes", []):
         if n.get("status") == "pending":
             print(json.dumps({
+                "sessionId": session_id,
+                "revision": revision,
                 "id": n["id"],
                 "title": n.get("title", ""),
                 "question": n.get("question", ""),
@@ -80,21 +106,6 @@ def get_pending():
             }, ensure_ascii=False, indent=2))
             return
     print(json.dumps({}, ensure_ascii=False))
-
-def set_answer(node_id, response_text):
-    graph = load_graph()
-    found = False
-    for n in graph.get("nodes", []):
-        if n.get("id") == node_id:
-            n["response"] = response_text
-            n["status"] = "done"
-            found = True
-            break
-    if found:
-        save_graph(graph)
-        print(f"[+] 节点 #{node_id} 已成功写入推理结果并标记为完成！")
-    else:
-        print(f"[-] 未找到节点 #{node_id}")
 
 def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
     """向本地 AxiomFlow 服务推送硬件探针快照"""
@@ -117,6 +128,10 @@ def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
             else:
                 print(f"[-] 上报失败: {res.get('error')}")
                 return False
+    except urllib.error.HTTPError as exc:
+        hint = "请核对 --session 和 --target。" if exc.code in (400, 404) else "请检查本地服务日志。"
+        print(f"[-] 探针请求失败 ({exc.code})，{hint}", file=sys.stderr)
+        return False
     except urllib.error.URLError as ue:
         print(f"[-] 无法连接到本地服务 ({api_url}): {ue}")
         print("    请确保先在终端运行 python server.py 服务。")
@@ -125,7 +140,7 @@ def push_probe_to_server(payload, api_url=DEFAULT_API_URL):
         print(f"[-] 推送硬件探针异常: {e}")
         return False
 
-def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None):
+def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None, session_id=None):
     """模拟 CS:APP eval() 在 fork() 之后子进程断点的物理真实寄存器与内存快照"""
     payload = {
         "title": "GDB 断点探针 · eval.c:28 (0x400da2)",
@@ -170,7 +185,8 @@ def push_mock_csapp_eval(api_url=DEFAULT_API_URL, target_node_id=None):
             "0x7fffffffe1d0:  0x00007fffffffe240  0x0000000000400da2"
         ),
         "notes": "fork() 返回子进程 (rax=0)，子进程即将恢复原信号掩码 prev_one 并执行 setpgid(0, 0)",
-        "targetNodeId": target_node_id
+        "targetNodeId": target_node_id,
+        "sessionId": session_id,
     }
     print("[*] 正在向 AxiomFlow 发送 CS:APP eval() 真实 GDB 断点探针...")
     return push_probe_to_server(payload, api_url)
@@ -250,21 +266,53 @@ def main():
     parser.add_argument("--answer", type=str, help="为指定节点写入答案 (配合 --node 使用)")
     parser.add_argument("--node", type=str, help="指定节点 ID")
     parser.add_argument("--mock-csapp-eval", action="store_true", help="推送 CS:APP eval() 经典子进程断点硬件探针")
-    parser.add_argument("--target", type=str, help="指定连线的目标课题节点 ID (配合 --mock-csapp-eval 或 probe 使用)")
+    parser.add_argument("--target", type=str, help="指定探针连线的目标节点 ID，多课题时需同时指定 --session")
     parser.add_argument("--url", type=str, default=DEFAULT_API_URL, help="AxiomFlow 探针 API 地址")
 
+    parser.add_argument("--session", help="指定课题 ID，查询时默认使用服务端活动课题，多课题回填时必填")
+    parser.add_argument("--revision", help="回填 --pending 或 --status 返回的课题版本号，配合 --session 使用")
     args = parser.parse_args()
+    if args.revision is not None and (not args.revision or not args.session or args.answer is None):
+        parser.error("--revision 需要有效版本号并配合 --session 和 --answer 使用")
 
-    if args.mock_csapp_eval:
-        push_mock_csapp_eval(api_url=args.url, target_node_id=args.target)
-    elif args.status:
-        list_status()
-    elif args.pending:
-        get_pending()
-    elif args.answer and args.node:
-        set_answer(args.node, args.answer)
-    else:
-        list_status()
+    try:
+        if args.mock_csapp_eval:
+            sid = args.session
+            if args.target is not None:
+                sid = resolve_session(args.url, sid, writing=True)
+            if not push_mock_csapp_eval(args.url, args.target, sid):
+                parser.exit(1)
+        elif args.answer is not None:
+            if not args.node:
+                parser.error("--answer 需要同时指定 --node")
+            session_id, revision = args.session, args.revision
+            if revision is None:
+                # Retain direct first answers, but never silently apply old work to a
+                # pending request, a restored duplicate or an existing answer.
+                session_id, revision, graph = workspace_snapshot(args.url, session_id, writing=True)
+                node = next((n for n in graph["nodes"] if n["id"] == args.node), None)
+                if node and (node.get("status") == "pending" or node.get("response")):
+                    parser.error("回填待办或修改已有答案需要 --session 和 --revision，请先核对 --pending 或 --status")
+            workspace_request(args.url, session_id, answer={
+                "nodeId": args.node, "response": args.answer, "revision": revision,
+            })
+            print(f"[+] 节点 #{args.node} 已成功写入推理结果。")
+        else:
+            session_id, revision, graph = workspace_snapshot(args.url, args.session)
+            if args.pending:
+                get_pending(graph, session_id, revision)
+            else:
+                print(f"sessionId={session_id} revision={revision}")
+                list_status(graph)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            parser.exit(1, "课题版本已变化，未写入答案。请重新读取 --pending 或 --status 并核对内容。\n")
+        parser.exit(1, f"课题服务请求失败 ({exc.code})。请核对课题和节点。\n")
+    except ValueError as exc:
+        parser.exit(1, f"无法处理课题请求。{exc}\n")
+    except OSError as exc:
+        parser.exit(1, f"无法读取课题服务，请检查 server.py 是否已启动。{exc}\n")
+
 
 if __name__ == "__main__":
     main()

@@ -1,11 +1,26 @@
 """Read-only Python/ESM syntax baseline. Run: python scripts/check_syntax.py."""
-import ast
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIRS = {"public", "scripts", "tests", "tools"}
+EXCLUDED = {"vendor", "materials", "node_modules", "__pycache__", ".venv", "venv"}
+
+
+def sources():
+    """Scan project code, including tests, without walking data folders or dependencies."""
+    for folder, subdirs, files in os.walk(ROOT):
+        current = Path(folder)
+        if current == ROOT:
+            subdirs[:] = sorted(SOURCE_DIRS.intersection(subdirs))
+        else:
+            subdirs[:] = sorted(set(subdirs) - EXCLUDED)
+        for name in sorted(files):
+            if name.endswith((".py", ".js", ".mjs")) and not name.endswith(".min.js"):
+                yield current / name
 
 
 def check_module(node, source):
@@ -36,24 +51,21 @@ def main():
             return 1
         print("PASS: checker accepts valid ESM and rejects invalid syntax")
 
-        python_files = sorted(ROOT.glob("*.py")) + sorted((ROOT / "scripts").glob("*.py"))
-        for filename in python_files:
+        for filename in sources():
             try:
-                ast.parse(filename.read_text(encoding="utf-8-sig"), filename=str(filename))
+                source = filename.read_text(encoding="utf-8-sig")
+                if filename.suffix == ".py":
+                    compile(source, str(filename), "exec", dont_inherit=True)
+                else:
+                    result = check_module(node, source)
+                    if result.returncode:
+                        failures += 1
+                        print(f"FAIL: {filename.relative_to(ROOT)}\n{result.stderr}", file=sys.stderr)
+                        continue
                 print(f"PASS: {filename.relative_to(ROOT)}")
             except (SyntaxError, UnicodeError) as error:
                 failures += 1
                 print(f"FAIL: {filename.relative_to(ROOT)}: {error}", file=sys.stderr)
-
-        for filename in sorted((ROOT / "public").rglob("*.js")):
-            if "vendor" in filename.relative_to(ROOT / "public").parts or filename.name.endswith(".min.js"):
-                continue
-            result = check_module(node, filename.read_text(encoding="utf-8-sig"))
-            if result.returncode:
-                failures += 1
-                print(f"FAIL: {filename.relative_to(ROOT)}\n{result.stderr}", file=sys.stderr)
-            else:
-                print(f"PASS: {filename.relative_to(ROOT)}")
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: unable to complete checks: {error}", file=sys.stderr)
         return 1
