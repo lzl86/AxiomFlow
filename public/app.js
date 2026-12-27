@@ -1780,7 +1780,9 @@ function openDrawer(tab) {
         document.getElementById('paper-content').scrollTop = graph.activeDoc?.scrollTop || 0;
         return;
       }
-      if (!currentPdfDoc || !pdfPages) return;
+      // A PDF mounted in the hidden drawer still has placeholder dimensions.
+      // Restoring a pixel offset here would replace the saved page before fit.
+      if (!currentPdfDoc || !pdfPages?.width) return;
       const scroller = document.getElementById('pdf-view-container');
       const top = lastSavedPdfScrollTop ?? graph.activeDoc?.scrollTop;
       if (top != null) scroller.scrollTop = top;
@@ -2058,7 +2060,7 @@ function rememberReadingPosition() {
   doc.doc_sha256 = reader.hash;
   if (currentDocMode === 'pdf' && pdfPages?.slots.size) {
     const scroller = document.getElementById('pdf-view-container');
-    if (!scroller.clientWidth) return;
+    if (!scroller.clientWidth || !pdfPages.width) return;
     const pos = pdfPosition();
     doc.currentPage = pos.page;
     doc.pageOffset = pos.offset;
@@ -2772,7 +2774,7 @@ async function buildContinuousScrollLayout(position) {
 
 function updateCurrentPageOnScroll() {
   if (isRestoringBreakpoint || !pdfPages?.slots.size) return;
-  if (!pdfPages.scroller.clientWidth) return;
+  if (!pdfPages.width || !pdfPages.scroller.clientWidth) return;
   currentPdfPageNum = pdfPosition().page;
   const input = document.getElementById('pdf-page-input');
   if (document.activeElement !== input) input.value = currentPdfPageNum;
@@ -2840,7 +2842,8 @@ function setupPdfControls() {
     if (!pdfPages?.slots.size || !view.clientWidth) return;
     const current = reader;
     const position = pdfPages.width ? pdfPosition() : {
-      page: currentPdfPageNum, offset: graph.activeDoc?.pageOffset, legacyTop: graph.activeDoc?.scrollTop
+      page: currentPdfPageNum, offset: graph.activeDoc?.pageOffset,
+      legacyTop: graph.activeDoc?.scrollTop, legacyScale: graph.activeDoc?.userScale
     };
     zoomRatio = Math.max(0.5, Math.min(3, zoomRatio * factor));
     try {
@@ -2859,6 +2862,10 @@ function setupPdfControls() {
     clearTimeout(resizePdfTimer);
     resizeDeferred = false;
     if (!pdfPages || !view.clientWidth || Math.abs(view.clientWidth - pdfPages.width) < 2) return;
+    if (pdfPages.width === 0) {
+      resizePdf();
+      return;
+    }
     resizePdfTimer = setTimeout(() => {
       const selection = window.getSelection();
       const selected = selection?.rangeCount && !selection.isCollapsed && view.contains(selection.anchorNode);

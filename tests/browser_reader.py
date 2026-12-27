@@ -144,6 +144,35 @@ class ReaderBrowserTests(unittest.TestCase):
                 expect(self.page.locator(target)).to_contain_text(expected)
                 self.assertEqual(self.store.read(None)[1]["activeDoc"]["name"], current)
 
+    def test_reopening_after_hidden_pdf_load_restores_page_and_relative_offset(self):
+        page = self.page
+        self.select("first.pdf")
+        expect(page.locator("#pdf-slot-1 .textLayer")).to_contain_text("First PDF")
+        with page.expect_response(lambda r: "/api/graph?" in r.url and r.request.method == "POST"
+                                  and r.request.post_data_json["activeDoc"].get("currentPage") == 9):
+            page.locator("#pdf-slot-9").evaluate("""slot => {
+                slot.scrollIntoView({block: 'start', behavior: 'instant'});
+                document.querySelector('#pdf-view-container').scrollTop += slot.offsetHeight * 0.32;
+            }""")
+        page.set_viewport_size({"width": 1258, "height": 761})
+        page.reload()
+        # Let PDF.js finish mounting while the reader has no measurable width.
+        page.locator("#pdf-slot-32").wait_for(state="attached")
+        expect(page.locator("#pdf-view-container")).to_be_hidden()
+        with page.expect_response(lambda r: "/api/graph?" in r.url and r.request.method == "POST"):
+            page.locator("#btn-toggle-reader").click()
+        doc = self.store.read(None)[1]["activeDoc"]
+        self.assertEqual(doc["currentPage"], 9)
+        self.assertAlmostEqual(doc["pageOffset"], 0.32, delta=0.01)
+        expect(page.locator("#pdf-page-input")).to_have_value("9")
+        expect(page.locator("#pdf-slot-9 canvas")).to_be_in_viewport()
+        page.locator("#btn-resume-dismiss").click()
+        offset = page.locator("#pdf-slot-9").evaluate("""slot => {
+            const view = document.querySelector('#pdf-view-container');
+            return (view.getBoundingClientRect().top - slot.getBoundingClientRect().top) / slot.offsetHeight;
+        }""")
+        self.assertAlmostEqual(offset, 0.32, delta=0.01)
+
     def test_page_number_jump_does_not_allocate_intermediate_canvases(self):
         self.select("first.pdf")
         page = self.page

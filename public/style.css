@@ -3807,10 +3807,15 @@ body:has(.drawer.open) #empty-workspace { display: none; }
 }
 
 /* 3. 续读引导通知条 (Resume Banner) */
-.reader-resume-banner {
+.resume-banner-overlay {
+  /* The notice must not change the saved page position when it disappears. */
   position: sticky;
   top: 6px;
+  height: 0;
   z-index: 70;
+}
+
+.reader-resume-banner {
   margin: 0 16px 10px 16px;
   background: rgba(30, 41, 59, 0.95);
   backdrop-filter: blur(12px);
