@@ -3,7 +3,9 @@
 import base64
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -70,23 +72,29 @@ def save_upload(directory, filename, encoded):
         if b"\0" in raw:
             raise ValueError("请选择文本文献")
 
-    # A URL also identifies the document in saved annotations. Reserve a new name
-    # atomically even if two tabs upload files with the same name concurrently.
-    candidate = path
-    suffix = 2
-    while True:
-        try:
-            stream = candidate.open("xb")
-            break
-        except FileExistsError:
-            candidate = path.with_name(f"{path.stem} ({suffix}){path.suffix}")
-            suffix += 1
+    # An annotation uses the final URL as its source. Only publish complete
+    # files, without replacing a concurrent upload or an existing citation.
+    tmp = tempfile.NamedTemporaryFile(dir=directory, prefix=".upload-", delete=False)
     try:
-        with stream:
-            stream.write(raw)
-    except OSError:
-        candidate.unlink(missing_ok=True)
-        raise
+        with tmp:
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+
+        # On Windows rename refuses to overwrite. POSIX rename would replace
+        # the destination, so create a hard link on that same volume instead.
+        publish = os.rename if os.name == "nt" else os.link
+        candidate = path
+        suffix = 2
+        while True:
+            try:
+                publish(tmp.name, candidate)
+                break
+            except FileExistsError:
+                candidate = path.with_name(f"{path.stem} ({suffix}){path.suffix}")
+                suffix += 1
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
     return material_info(candidate)
 
 

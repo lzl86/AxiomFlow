@@ -69,6 +69,21 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(result["type"], "markdown")
             self.assertNotIn(" ", result["url"])
 
+    def test_upload_publishes_only_after_successful_sync(self):
+        path = self.directory / "article.md"
+
+        def disk_full(_):
+            self.assertFalse(path.exists())
+            self.assertFalse(list(self.directory.glob("*.md")))
+            raise OSError("disk full")
+
+        with patch("evidence.os.fsync", side_effect=disk_full), self.assertRaises(OSError):
+            evidence.save_upload(self.directory, path.name, encode(b"interrupted"))
+        self.assertFalse(list(self.directory.iterdir()))
+        saved = evidence.save_upload(self.directory, path.name, encode(b"complete"))
+        self.assertEqual(saved["name"], path.name)
+        self.assertEqual(path.read_bytes(), b"complete")
+
     def test_invalid_uploads_leave_no_files(self):
         cases = [
             ("new.txt", ""), ("new.md", "???"), ("new.md", encode(b"\xff")),
