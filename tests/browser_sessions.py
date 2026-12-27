@@ -213,6 +213,32 @@ class SessionBrowserTests(unittest.TestCase):
         self.assertEqual(self.store.read(None)[1]["nodes"][0]["question"], "Local")
         self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "Elsewhere")
 
+    def test_answer_updates_controls_without_interrupting_an_editor(self):
+        self.inspect()
+        release = threading.Event()
+
+        def model(*args, **kwargs):
+            if not release.wait(12):
+                raise TimeoutError()
+            return io.BytesIO(b'{"choices":[{"message":{"content":"New result"}}]}')
+
+        button = self.page.locator("#btn-trigger-generate")
+        field = self.page.locator("#node-edit-question")
+        with patch.object(server, "open_model", model):
+            try:
+                with self.page.expect_request("**/api/generate"):
+                    button.click()
+                field.focus()
+                field.evaluate("el => el.setSelectionRange(1, 3)")
+                expect(button).to_be_disabled()
+            finally:
+                release.set()
+            expect(self.page.locator("#nodes-container")).to_contain_text("New result")
+            expect(button).to_be_enabled()
+            expect(field).to_be_focused()
+            self.assertEqual(field.evaluate("el => [el.selectionStart, el.selectionEnd]"), [1, 3])
+            expect(self.page.locator("#answer-history-slot")).to_contain_text("local-test")
+
     def test_generation_after_switch_changes_only_original_session(self):
         self.inspect()
         release = threading.Event()

@@ -266,6 +266,8 @@ function acceptWorkspaceUpdate(session, { invalidated = false } = {}) {
   requestAnimationFrame(() => renderEdges());
   if (!document.activeElement?.closest('#inspector-content input, #inspector-content textarea')) {
     updateContextInspector();
+  } else {
+    syncGenerationControls();
   }
   if (previousDoc !== graph.activeDoc?.url) {
     restoreSessionActiveDoc();
@@ -995,6 +997,19 @@ function answerHistory(node) {
   return `<div class="answer-history">${warning}<div>${stamp}</div>${counts}</div>`;
 }
 
+function syncGenerationControls() {
+  const button = document.getElementById('btn-trigger-generate');
+  const node = graph.nodes.find(item => item.id === selectedNodeId);
+  if (!button || !node) return;
+  const busy = generating.has(generationKey(node.id));
+  button.disabled = busy;
+  button.textContent = busy
+    ? `正在调用 ${currentConfig.model} 生成解答…`
+    : `调用 ${currentConfig.model} 原地生成解答`;
+  const history = document.getElementById('answer-history-slot');
+  if (history) history.innerHTML = answerHistory(node);
+}
+
 // 更新上下文审查器面板
 function updateContextInspector() {
   const node = graph.nodes.find(n => n.id === selectedNodeId);
@@ -1113,7 +1128,6 @@ function updateContextInspector() {
     <!-- 核心操作区（置顶优先展示，无需下滚查找） -->
     <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px;">
       <button id="btn-trigger-generate" class="btn btn-primary" style="justify-content: center; padding: 10px; font-size: 13px; box-shadow: 0 4px 14px rgba(79, 70, 229, 0.4);">
-        调用 ${escapeHtml(currentConfig.model)} 原地生成解答
       </button>
       
       <button id="btn-open-inquiry" class="btn" style="justify-content: center; background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.4); color: #34d399; padding: 8px; font-size: 12.5px;">
@@ -1130,7 +1144,7 @@ function updateContextInspector() {
     <div style="background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; font-size: 11.5px; line-height: 1.45; color: var(--text-primary);">
       <span style="color: #38bdf8; font-weight: 600;">上下文范围</span>
       下方预览只含画布上游内容和当前问题。服务端会另加系统指令及当前节点绑定的文献原文。
-      ${answerHistory(node)}
+      <div id="answer-history-slot"></div>
     </div>
 
     ${node.annotation_ref || node.id.startsWith('n_ann_') ? `
@@ -1317,8 +1331,10 @@ function updateContextInspector() {
     }
   };
 
+  syncGenerationControls();
   document.getElementById('btn-trigger-generate').onclick = () => {
-    generateAnswerForNode(node);
+    const current = graph.nodes.find(item => item.id === node.id);
+    if (current) generateAnswerForNode(current);
   };
 
   document.getElementById('btn-open-inquiry').onclick = () => {
@@ -1358,13 +1374,8 @@ async function generateAnswerForNode(node) {
   const compiled = compilePrompt(partition);
   const promptText = compiled.fullText;
 
-  const btn = document.getElementById('btn-trigger-generate');
-  if (btn) {
-    btn.disabled = true;
-    btn.innerText = `正在调用 ${currentConfig.model} 深度推演中...`;
-  }
-
   generating.add(key);
+  syncGenerationControls();
   renderNodes();
   requestAnimationFrame(() => renderEdges());
   updateStatus(`正在请求 ${currentConfig.model} 生成 #${node.id} ...`);
@@ -1420,9 +1431,13 @@ async function generateAnswerForNode(node) {
     if (workspace === session) {
       renderNodes();
       requestAnimationFrame(() => renderEdges());
-      if (selectedNodeId === node.id && !document.activeElement?.matches('input, textarea')) {
-        updateContextInspector();
+      if (selectedNodeId === node.id) {
+        // Preserve the editor, including any active IME or selection.
+        if (document.activeElement?.matches('input, textarea')) syncGenerationControls();
+        else updateContextInspector();
       }
+    } else if (currentSessionId === session.id) {
+      syncGenerationControls();
     }
   }
 }
