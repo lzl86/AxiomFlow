@@ -173,6 +173,28 @@ class ReaderBrowserTests(unittest.TestCase):
         }""")
         self.assertAlmostEqual(offset, 0.32, delta=0.01)
 
+    def test_landscape_figure_before_destination_keeps_pdf_page_aligned(self):
+        path = server.MATERIALS_DIR / "mixed.pdf"
+        template = PdfReader(io.BytesIO(make_pdf(b"Mixed PDF"))).pages[0]
+        pdf = PdfWriter()
+        for number in range(1, 21):
+            sheet = pdf.add_page(template)
+            sheet.mediabox.upper_right = (200, 140 if number == 15 else 280)
+        pdf.write(path)
+        page = self.page
+        page.reload()
+        page.locator("#btn-toggle-reader").click()
+        self.select(path.name)
+        expect(page.locator("#pdf-slot-1 .textLayer")).to_contain_text("Mixed PDF")
+        page.fill("#pdf-page-input", "16")
+        page.locator("#pdf-page-input").press("Enter")
+        expect(page.locator("#pdf-slot-15 .textLayer")).to_contain_text("Mixed PDF")
+        expect(page.locator("#pdf-slot-16 canvas")).to_be_in_viewport()
+        distance = page.locator("#pdf-slot-16").evaluate("""slot =>
+            slot.getBoundingClientRect().top - document.querySelector('#pdf-view-container').getBoundingClientRect().top
+        """)
+        self.assertAlmostEqual(distance, 0, delta=1)
+
     def test_page_number_jump_does_not_allocate_intermediate_canvases(self):
         self.select("first.pdf")
         page = self.page

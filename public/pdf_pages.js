@@ -64,7 +64,18 @@ export class PdfPages {
       canvas.width = Math.floor(viewport.width * outputScale);
       canvas.height = Math.floor(viewport.height * outputScale);
       slot.style.width = canvas.style.width = Math.floor(viewport.width) + 'px';
-      slot.style.height = canvas.style.height = Math.floor(viewport.height) + 'px';
+      const height = Math.floor(viewport.height);
+      canvas.style.height = height + 'px';
+      if (slot.style.height !== canvas.style.height) {
+        // The first page only estimates the size of unseen pages. Preserve
+        // the fraction above the viewport when a different page size arrives.
+        const rect = slot.getBoundingClientRect();
+        const above = this.scroller.getBoundingClientRect().top - rect.top;
+        const fraction = rect.height ? Math.max(0, Math.min(1, above / rect.height)) : 0;
+        const top = this.scroller.scrollTop;
+        slot.style.height = canvas.style.height;
+        if (fraction) this.scroller.scrollTop = top + fraction * (height - rect.height);
+      }
       job.paint = page.render({
         canvasContext: canvas.getContext('2d'), viewport,
         transform: outputScale === 1 ? null : [outputScale, 0, 0, outputScale, 0, 0]
