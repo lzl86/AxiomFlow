@@ -1,11 +1,16 @@
 """Optional browser checks. Run python -m unittest discover -s tests -p browser_config.py."""
 
+import io
+import threading
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
 import server
 from browser_support import launch_browser, run_app
+from test_evidence import make_pdf
 
 
 class BrowserConfigTests(unittest.TestCase):
@@ -17,30 +22,45 @@ class BrowserConfigTests(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        app = run_app()
-        self.base, _ = app.__enter__()
-        self.addCleanup(app.__exit__, None, None, None)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.base, self.httpd = stack.enter_context(run_app())
         self.page = self.browser.new_page(viewport={"width": 1280, "height": 640})
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(5000)
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        def offline(route):
+            if route.request.url.startswith(self.base + "/"):
+                return route.continue_()
+            self.errors.append("Unexpected external resource " + route.request.url)
+            route.abort()
+        self.page.route("**/*", offline)
+        self.page.add_init_script("""
+            window.violations = [];
+            document.addEventListener('securitypolicyviolation', event => {
+                window.violations.push([event.effectiveDirective, event.blockedURI]);
+            });
+        """)
 
     def tearDown(self):
         self.assertEqual(self.errors, [])
+        self.assertFalse(self.page.evaluate("window.violations"))
 
     def open_page(self):
-        self.page.goto(self.base)
+        response = self.page.goto(self.base)
+        self.assertIn("script-src 'self'", response.headers["content-security-policy"])
         expect(self.page.locator("#paper-content h1")).to_have_count(1)
 
     def test_credentials_are_never_repopulated_and_can_be_cleared(self):
         page = self.page
-        page.request.post(self.base + "/api/config", data={"api_key": "local-test-only"})
+        page.request.post(self.base + "/api/config", data={"api_key": "local-test-only", "temperature": 1.3})
         self.open_page()
         page.locator("#btn-open-settings").click()
         key = page.locator("#cfg-api-key")
         expect(key).to_have_value("")
         expect(page.locator("#cfg-key-status")).to_have_text("已保存")
+        expect(page.locator("#cfg-temperature")).to_have_value("1.3")
         self.assertEqual(page.locator("#cfg-vision-model-select").input_value(), "local-test")
         key.fill("draft")
         page.locator("#btn-toggle-key-visibility").click()
@@ -54,6 +74,7 @@ class BrowserConfigTests(unittest.TestCase):
         expect(key).to_have_value("")
         self.assertIsNone(page.evaluate("localStorage.getItem('axiomflow_provider_keys')"))
         self.assertEqual(server.get_config()["api_key"], "second-key")
+        self.assertEqual(server.get_config()["temperature"], 1.3)
         page.locator("#btn-open-settings").click()
         page.locator("#cfg-clear-key").check()
         page.locator("#btn-save-settings").click()
@@ -71,6 +92,141 @@ class BrowserConfigTests(unittest.TestCase):
         page.once("dialog", lambda dialog: dialog.accept())
         page.locator("#cfg-delete-legacy").click()
         self.assertIsNone(page.evaluate("localStorage.getItem('axiomflow_provider_keys')"))
+
+    def test_browser_storage_can_be_disabled(self):
+        page = self.page
+        page.add_init_script("""
+            Object.defineProperty(window, 'localStorage', {
+                get() { throw new DOMException('Storage disabled', 'SecurityError'); }
+            });
+        """)
+        self.open_page()
+        page.locator("#btn-toggle-theme").click()
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        page.locator("#btn-open-settings").click()
+        expect(page.locator("#cfg-api-base")).to_have_value("http://127.0.0.1:1/v1")
+        expect(page.locator("#cfg-legacy-notice")).to_be_hidden()
+
+    def test_configuration_can_recover_after_a_temporary_outage(self):
+        page = self.page
+        dialogs = []
+        page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.accept()))
+        config = "**/api/config"
+        disconnect = lambda route: route.abort("internetdisconnected")
+        page.route(config, disconnect)
+        self.open_page()
+        with page.expect_event("dialog"):
+            page.locator("#btn-open-settings").click()
+        expect(page.locator("#settings-modal")).to_be_hidden()
+        self.assertIn("无法读取", dialogs[-1])
+
+        # Read the actual persisted endpoint, not an initial fallback.
+        page.unroute(config, disconnect)
+        page.locator("#btn-open-settings").click()
+        expect(page.locator("#cfg-api-base")).to_have_value("http://127.0.0.1:1/v1")
+        key = page.locator("#cfg-api-key")
+        key.fill("retry-me")
+        page.route(config, disconnect)
+        with page.expect_event("dialog"):
+            page.locator("#btn-save-settings").click()
+        self.assertIn("保存失败", dialogs[-1])
+        expect(key).to_have_value("retry-me")
+        self.assertFalse(server.get_config()["api_key"])
+        page.unroute(config, disconnect)
+        page.locator("#btn-save-settings").click()
+        expect(page.locator("#settings-modal")).to_be_hidden()
+        expect(key).to_have_value("")
+        self.assertEqual(server.get_config()["api_key"], "retry-me")
+
+    def test_slow_connection_probe_must_not_update_new_settings(self):
+        page = self.page
+        self.open_page()
+        page.locator("#btn-open-settings").click()
+        release = threading.Event()
+
+        def respond(request, timeout):
+            release.wait(5)
+            return io.BytesIO(b'{"choices":[{"message":{"content":"pong"}}]}')
+
+        with patch.object(server, "open_model", side_effect=respond):
+            with page.expect_request("**/api/test-connection") as probe:
+                page.locator("#btn-test-connection").click()
+            self.assertNotIn("api_key", probe.value.post_data_json)
+            page.locator("[data-provider=custom_proxy]").click()
+            release.set()
+            expect(page.locator("#btn-test-connection")).to_be_enabled()
+            expect(page.locator("#cfg-test-status")).to_be_hidden()
+
+    def test_provider_presets_do_not_share_key_drafts_or_test_results(self):
+        page = self.page
+        self.open_page()
+        page.locator("#btn-open-settings").click()
+        page.locator("[data-provider=siliconflow]").click()
+        key = page.locator("#cfg-api-key")
+        key.fill("discard-this")
+        page.locator("[data-provider=openai]").click()
+        expect(key).to_have_value("")
+        expect(page.locator("#cfg-api-base")).to_have_value("https://api.openai.com/v1")
+        page.route("**/api/fetch-models", lambda route: route.fulfill(
+            json={"ok": True, "models": ["test-vision"]}))
+        with page.expect_request("**/api/fetch-models") as request:
+            page.locator("#btn-fetch-models").click()
+        self.assertNotIn("api_key", request.value.post_data_json)
+        page.locator("#cfg-vision-model-select").select_option("test-vision")
+        key.fill("mock-key")
+        page.route("**/api/test-connection", lambda route: route.fulfill(
+            json={"ok": True, "message": "Test completed"}))
+        with page.expect_request("**/api/test-connection") as probe:
+            page.locator("#btn-test-connection").click()
+        self.assertEqual(probe.value.post_data_json["api_key"], "mock-key")
+        expect(page.locator("#cfg-test-status")).to_contain_text("Test completed")
+        page.locator("[data-provider=custom_proxy]").click()
+        expect(page.locator("#cfg-test-status")).to_be_hidden()
+        expect(key).to_have_value("")
+        page.locator("#btn-cancel-settings").click()
+        self.assertFalse(server.get_config()["provider_keys"])
+        self.assertIsNone(page.evaluate("localStorage.getItem('axiomflow_provider_keys')"))
+
+    def test_local_pdf_worker_and_fallback_outline(self):
+        page = self.page
+        self.open_page()
+        page.locator("#btn-toggle-reader").click()
+        page.locator("#input-upload-file").set_input_files({
+            "name": "read.pdf", "mimeType": "application/pdf", "buffer": make_pdf(),
+        })
+        expect(page.locator("#pdf-slot-1 .textLayer")).to_contain_text("Target PDF page")
+        outline = page.locator("#pdf-outline-tree [data-outline-page]")
+        expect(outline).to_have_count(1)
+        outline.evaluate("button => button.click()")
+        expect(page.locator("#pdf-page-input")).to_have_value("1")
+
+    def test_copy_and_retry_controls_work_without_inline_script(self):
+        page = self.page
+        source = "int x = 1;"
+        node = dict(id="snippet", kind="source_code", code=source, x=30, y=40, title="Test")
+        material = dict(id="ocr", kind="material", title="OCR", x=470, y=40, ocrStatus="failed",
+                        imageUrl="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                                 "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        sid = self.httpd.sessions.read(None)[0]
+        self.httpd.sessions.mutate(sid, lambda graph: graph.update(nodes=[node, material]))
+        page.add_init_script("""
+            Object.defineProperty(navigator, 'clipboard', {
+                value: {writeText: async value => { window.copiedText = value; }}
+            });
+        """)
+        self.open_page()
+        expect(page.locator("[onclick]")).to_have_count(0)
+        page.locator(".node [data-copy-snippet]").click()
+        self.assertEqual(page.evaluate("window.copiedText"), source)
+        page.locator("[data-id=snippet] .node-btn-expand").click()
+        page.evaluate("window.copiedText = ''")
+        page.locator("#modal-card-body [data-copy-snippet]").click()
+        self.assertEqual(page.evaluate("window.copiedText"), source)
+        page.keyboard.press("Escape")
+        result = {"ok": True, "analysis": "formula result"}
+        page.route("**/api/ocr-formula", lambda route: route.fulfill(json=result))
+        page.locator("[data-retry-ocr]").click()
+        expect(page.locator(".node[data-id=ocr] blockquote")).to_have_text("formula result")
 
     def test_markdown_filters_document_controls_and_renders_math_and_code(self):
         page = self.page

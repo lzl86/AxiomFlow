@@ -3,35 +3,8 @@
  * 移植自 ThoughtDAG 核心算法：Wires are the context.
  * 逆向后序遍历 (Post-order DFS) 入边，将图结构编译为确定性上下文数据包。
  */
-import { buildDag, DagError } from './dag.js';
-
-/**
- * 拓扑后序 DFS 遍历所有连入节点的上游祖先
- */
-export function walkUpAncestors(startId, nodes, edges) {
-  const { nodesById, incoming } = buildDag(nodes, edges);
-  if (!nodesById.has(startId)) throw new DagError('所选节点不存在');
-  const ordered = [];
-  const visited = new Set([startId]);
-  const visitedEdgeIds = new Set();
-  // 显式栈保留原 DFS 的入边顺序，深链不占用 JS 调用栈。
-  const stack = [{ id: startId, next: 0 }];
-  while (stack.length) {
-    const frame = stack[stack.length - 1];
-    const edge = incoming.get(frame.id)[frame.next++];
-    if (!edge) {
-      ordered.push(nodesById.get(frame.id));
-      stack.pop();
-      continue;
-    }
-    visitedEdgeIds.add(edge.id);
-    if (!visited.has(edge.source)) {
-      visited.add(edge.source);
-      stack.push({ id: edge.source, next: 0 });
-    }
-  }
-  return { ordered, visitedEdgeIds };
-}
+import { walkUpAncestors } from './dag.js';
+export { walkUpAncestors };
 
 /**
  * 将祖先节点集合按语义类型进行分区分流 (Partitioning)
@@ -82,6 +55,15 @@ function answerForContext(node) {
   return node.response || '(暂无结论)';
 }
 
+// Annotation questions can carry both a selected passage and a personal note.
+// Keep these separate, including for legacy annotation cards and follow-ups.
+function annotationQuote(node) {
+  if (!node || node.source_anchor || !(node.annotation_ref || node.id?.startsWith('n_ann_'))) return '';
+  const note = node.annotation_note?.trim();
+  const extra = note && note !== node.question?.trim() ? `个人笔记（非原文）：${note}\n` : '';
+  return `【批注原文 · ${node.citation || '未记录出处'}】\n${node.excerpt || '(未保存原文)'}\n${extra}`;
+}
+
 /**
  * 编译成最终输入模型的纯净 Context Prompt
  */
@@ -94,7 +76,9 @@ export function compilePrompt(partition) {
     sections.push("### 【客观文献与证据素材 (Grounding Materials)】");
     materials.forEach((m, idx) => {
       const cite = m.citation ? ` (${m.citation})` : '';
-      sections.push(`[Evidence #${idx + 1}: ${m.title || m.id}${cite}]\n${m.excerpt ?? m.content ?? ''}`);
+      const label = m.annotation_ref ? '文献批注' : (m.title || m.id);
+      const note = m.annotation_note ? `\n个人笔记（非原文）：${m.annotation_note}` : '';
+      sections.push(`[Evidence #${idx + 1}: ${label}${cite}]\n${m.excerpt ?? m.content ?? ''}${note}`);
     });
     sections.push("---");
   }
@@ -132,7 +116,7 @@ export function compilePrompt(partition) {
   if (references.length > 0) {
     sections.push("### 【参考论断 (Reference Blocks)】");
     references.forEach((r, idx) => {
-      sections.push(`[Reference #${idx + 1}: ${r.title || r.question || r.id}]\nQ: ${r.question || ''}\nA: ${answerForContext(r)}`);
+      sections.push(`[Reference #${idx + 1}: ${r.title || r.question || r.id}]\n${annotationQuote(r)}Q: ${r.question || ''}\nA: ${answerForContext(r)}`);
     });
     sections.push("---");
   }
@@ -141,7 +125,7 @@ export function compilePrompt(partition) {
   if (chainTurns.length > 0) {
     sections.push("### 【主干推演历史 (Conversation Chain)】");
     chainTurns.forEach((t, idx) => {
-      sections.push(`[Turn #${idx + 1}]\n提问: ${t.question || t.title || ''}\n结论: ${answerForContext(t)}`);
+      sections.push(`[Turn #${idx + 1}]\n${annotationQuote(t)}提问: ${t.question || t.title || ''}\n结论: ${answerForContext(t)}`);
     });
     sections.push("---");
   }
@@ -149,7 +133,9 @@ export function compilePrompt(partition) {
   // 5. 当前目标问题与自适应推演指令
   sections.push("### 【当前待解答课题】");
   const qText = targetNode?.question || '';
-  sections.push(`问题: ${qText}`);
+  const quote = annotationQuote(targetNode);
+  if (quote) sections.push(quote);
+  sections.push(`${quote ? '个人提问' : '问题'}: ${qText}`);
 
   const hasSystemsEvidence = codes.length > 0 || probes.length > 0;
   const isSystemsKeyword = /\b(?:eval|fork)\s*\(|\b(?:sigchld|sigprocmask|setpgid|execve|race\s*conditions?)\b|并发竞态|信号掩码|进程组|寄存器|反汇编/i.test(qText);
@@ -157,6 +143,8 @@ export function compilePrompt(partition) {
   if (hasSystemsEvidence || isSystemsKeyword) {
     sections.push(`【底层微观机制与时序深度推导要求】：
 请聚焦当前问题，说明关键步骤和因果关系。若涉及并发或信号，分析可能的执行顺序及竞态条件。若提供了源码、寄存器、反汇编或栈帧记录，请用具体内容核对推断，明确区分观测结果与假设。`);
+  } else if (quote) {
+    sections.push("【解答要求】：结合所标出的原文和出处解答，区分文献陈述与个人笔记，证据不足时说明缺失内容。");
   } else if (materials.length > 0) {
     sections.push("【解答要求】：引用具体文献片段时标明对应的 Evidence 编号及已提供的出处。区分原文、推论和未确定的信息，证据不足时说明缺失内容，不要虚构页码。");
   } else if (chainTurns.length > 0 || references.length > 0) {

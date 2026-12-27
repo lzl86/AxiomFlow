@@ -136,14 +136,14 @@
     </div>
 
     <!-- 选项卡 2：文献阅读器 -->
-    <div id="reader-panel" class="drawer-body" style="display: none; position: relative; height: 100%; display: flex; flex-direction: column;">
+    <div id="reader-panel" class="drawer-body" style="position: relative;">
       <!-- 顶部 2px 极细微阅读进度指示线 -->
       <div id="reader-progress-line" class="reader-progress-line"></div>
 
-      <!-- 单行紧凑型文献与控制工具栏 -->
+      <!-- 阅读工具按抽屉可用宽度换行 -->
       <div class="reader-compact-toolbar">
         <div class="reader-toolbar-left">
-          <span style="font-size: 11px; color: #94a3b8; font-weight: 600;">[文献]</span>
+          <label for="doc-selector">文献</label>
           <select id="doc-selector" class="doc-selector" title="选择或切换当前课题绑定的文献资产">
             <option value="">正在载入文献资产库...</option>
           </select>
@@ -153,24 +153,30 @@
           </label>
         </div>
 
-        <!-- PDF 原生导航控制器 (单行合并) -->
+        <!-- PDF 页面导航与缩放 -->
         <div id="pdf-toolbar" class="pdf-compact-bar" style="display: none;">
-          <button id="btn-toggle-outline" class="btn btn-xs" title="展开/收起文献章节目录大纲">📑 目录</button>
-          <button id="btn-reader-annotations" class="btn btn-xs" title="当前文献批注统计 (点击在批注间连续定位)">📝 批注 (<span id="reader-ann-count">0</span>)</button>
-          <button id="btn-neighborhood-probe" class="btn btn-xs" style="background: rgba(99, 102, 241, 0.18); border-color: rgba(99, 102, 241, 0.4); color: #a5b4fc;" title="对当前阅读页执行前后2页邻域切片研读">[邻域研读]</button>
-          <button id="pdf-prev" class="btn btn-xs" title="上一页">◀</button>
-          <span class="pdf-page-indicator"><input id="pdf-page-input" type="number" value="1" min="1"> / <span id="pdf-page-count">-</span></span>
-          <button id="pdf-next" class="btn btn-xs" title="下一页">▶</button>
-          <button id="btn-pdf-snip" class="btn btn-xs btn-snip-accent" title="开启框选模式：在公式或插图上按住鼠标左键拉框，截取高清切片入图">[框选公式]</button>
-          <button id="pdf-zoom-out" class="btn btn-xs" title="缩小">-</button>
-          <span id="pdf-zoom-level" class="pdf-zoom-label">自适应</span>
-          <button id="pdf-zoom-in" class="btn btn-xs" title="放大">+</button>
+          <div class="pdf-control-group">
+            <button id="btn-toggle-outline" class="btn btn-xs" title="展开/收起文献章节目录大纲">目录</button>
+            <button id="btn-reader-annotations" class="btn btn-xs" title="当前文献批注统计 (点击在批注间连续定位)">批注 (<span id="reader-ann-count">0</span>)</button>
+            <button id="btn-neighborhood-probe" class="btn btn-xs" style="background: rgba(99, 102, 241, 0.18); border-color: rgba(99, 102, 241, 0.4); color: #a5b4fc;" title="对当前阅读页执行前后2页邻域切片研读">邻域研读</button>
+          </div>
+          <div class="pdf-control-group">
+            <button id="pdf-prev" class="btn btn-xs" title="上一页">◀</button>
+            <span class="pdf-page-indicator"><input id="pdf-page-input" aria-label="当前页" type="number" value="1" min="1"> / <span id="pdf-page-count">-</span></span>
+            <button id="pdf-next" class="btn btn-xs" title="下一页">▶</button>
+          </div>
+          <button id="btn-pdf-snip" class="btn btn-xs btn-snip-accent" title="开启框选模式：在公式或插图上按住鼠标左键拉框，截取高清切片入图">框选公式</button>
+          <div class="pdf-control-group">
+            <button id="pdf-zoom-out" class="btn btn-xs" title="缩小">-</button>
+            <span id="pdf-zoom-level" class="pdf-zoom-label">自适应</span>
+            <button id="pdf-zoom-in" class="btn btn-xs" title="放大">+</button>
+          </div>
         </div>
       </div>
 
       <!-- 划词浮动工具栏 -->
       <div id="extract-toolbar" style="display: none; position: sticky; top: 0; z-index: 100; margin-bottom: 10px;">
-        <button onclick="extractSelectedToCanvas()" class="btn btn-success" style="width: 100%; justify-content: center; box-shadow: 0 4px 12px rgba(16, 185, 129, 0.4);">
+        <button id="btn-extract-selection" type="button" class="btn btn-success" style="width: 100%; justify-content: center; box-shadow: 0 4px 12px rgba(16, 185, 129, 0.4);">
           [摘录] 将圈选文字摘录至画布 (生成证据锚点)
         </button>
       </div>
@@ -186,7 +192,7 @@
           <div style="padding: 8px 10px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.2);">
             <span style="font-weight: 600; color: #f1f5f9; display: flex; align-items: center; gap: 6px; font-size: 12px;">[目录大纲]</span>
             <div style="display: flex; align-items: center; gap: 4px;">
-              <button id="btn-ai-outline" class="btn btn-xs" style="padding: 1px 6px; font-size: 10px; background: rgba(99, 102, 241, 0.2); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.4);" title="智能提取或通过AI解析章节骨架">[AI 骨架]</button>
+              <button id="btn-ai-outline" class="btn btn-xs" style="padding: 1px 6px; font-size: 10px; background: rgba(99, 102, 241, 0.2); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.4);" title="将文献目录或开头最多 7000 个字符发送给当前模型，用于提取章节">[AI 骨架]</button>
               <button id="btn-close-outline" class="btn" style="padding: 1px 6px; font-size: 11px;" title="收起大纲">✕</button>
             </div>
           </div>
@@ -231,7 +237,7 @@
         </aside>
 
         <!-- 右侧 PDF 原生连续垂直滚动视图 (支持公式/插图秒级渲染与高精度截框) -->
-        <div id="pdf-view-container" style="flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; position: relative; background: #0b0f19; border-radius: 6px; border: 1px solid var(--border-color); text-align: center; padding: 14px 0; scroll-behavior: smooth;">
+        <div id="pdf-view-container" style="flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; position: relative; background: #0b0f19; border-radius: 6px; border: 1px solid var(--border-color); text-align: center; padding: 14px 0; overflow-anchor: none;">
           <!-- 续读引导通知条 -->
           <div id="reader-resume-banner" class="reader-resume-banner" style="display: none;">
             <div class="resume-banner-content">
@@ -259,7 +265,7 @@
 
   <!-- 深入询问概念与分支展开弹窗 -->
   <div id="inquiry-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal-card">
+    <div class="modal-card" style="max-height: 94vh;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
           <span style="font-size: 12px; font-weight: 700; color: #818cf8;">[研读]</span>
@@ -271,7 +277,7 @@
         <button id="btn-close-inquiry" class="modal-close-btn">✕</button>
       </div>
 
-      <div class="modal-body">
+      <div class="modal-body" style="overflow-y: auto;">
         <!-- 文献邻域物理切片精准锚定横幅 (按需显隐) -->
         <div id="inquiry-neighborhood-banner" style="display: none; background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(99, 102, 241, 0.4); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px;">
           <div style="display: flex; align-items: center; justify-content: space-between;">
@@ -279,6 +285,13 @@
             <span id="neighborhood-banner-chars" style="font-size: 10px; color: #94a3b8; font-family: ui-monospace, monospace;">4,893 字符</span>
           </div>
           <div id="neighborhood-banner-doc" style="font-size: 11.5px; color: #cbd5e1; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">文献: ...</div>
+          <label for="inquiry-parent-select" style="display: block; margin: 10px 0 4px; font-size: 12px;">
+            问题上下文
+          </label>
+          <select id="inquiry-parent-select" class="inquiry-textarea" style="height: 36px; padding: 6px;">
+            <option value="">独立研读，仅使用本次文献片段</option>
+          </select>
+          <div id="inquiry-parent-hint" style="margin-top: 4px; font-size: 12px;" aria-live="polite"></div>
         </div>
 
         <!-- 智能识别概念建议词 -->
@@ -395,7 +408,7 @@ void eval(char *cmdline) {
           <span style="font-size: 11px; font-weight: 700; color: #818cf8;">[配置]</span>
           <div>
             <h3 style="font-size: 15px; font-weight: 600; color: #f8fafc; margin: 0;">模型调度与服务商配置</h3>
-            <p style="font-size: 11px; color: #94a3b8; margin-top: 2px;">支持国产 DeepSeek-V4 Pro / Qwen3.8-Max 与国际顶级模型自主组合</p>
+            <p style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">选择接口、推理模型与视觉模型。仅向信任的服务商发送研究资料。</p>
           </div>
         </div>
         <button id="btn-close-settings" class="modal-close-btn">✕</button>
@@ -408,7 +421,7 @@ void eval(char *cmdline) {
             <label style="font-size: 12px; font-weight: 600; color: #94a3b8;">一键切换服务商预设</label>
             <span style="font-size: 10.5px; color: #38bdf8;">点击即自动配齐模型与接口</span>
           </div>
-          <div class="provider-presets-grid" style="display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px;">
+          <div class="provider-presets-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 5px;">
             <button type="button" class="btn-preset-provider" data-provider="siliconflow" title="硅基流动：DeepSeek-V4 Pro / R1 + Qwen2.5-VL-72B">
               <span class="preset-flag">[国内]</span>
               <span class="preset-name">硅基流动</span>
@@ -437,14 +450,14 @@ void eval(char *cmdline) {
         </div>
 
         <!-- 动态服务商技术说明与控制台官网链接 -->
-        <div id="cfg-provider-hint-bar" style="margin-bottom: 12px; padding: 7px 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 6px; font-size: 11.5px; color: #94a3b8; display: flex; align-items: center; justify-content: space-between;">
+        <div id="cfg-provider-hint-bar" style="margin-bottom: 12px; padding: 7px 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 6px; font-size: 11.5px; color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;">
           <span id="cfg-provider-hint-text">服务商：硅基流动 · 推荐 DeepSeek-V4 Pro (推理) + Qwen2.5-VL-72B (视觉)</span>
           <a id="cfg-provider-link" href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener noreferrer" style="color: #818cf8; text-decoration: none; font-size: 11.5px; display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;">
             <span>cloud.siliconflow.cn ↗</span>
           </a>
         </div>
 
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 12px;">
           <div>
             <label for="cfg-api-base" style="font-size: 12px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">接口基址 (API Base)</label>
             <input id="cfg-api-base" type="text" class="inquiry-textarea" style="height: 38px; resize: none; font-size: 12px;" value="https://api.siliconflow.cn/v1" placeholder="例如: https://api.yourproxy.com/v1">
@@ -494,7 +507,7 @@ void eval(char *cmdline) {
         <div style="margin-bottom: 14px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
             <label style="font-size: 12px; font-weight: 600; color: #94a3b8;">多模态视觉模型 (Vision Model · 截框公式/光路解析)</label>
-            <span style="font-size: 10.5px; color: #818cf8;" id="cfg-vision-badge">双引擎分发守卫</span>
+            <span style="font-size: 10.5px; color: var(--text-secondary);" id="cfg-vision-badge">用于公式识别</span>
           </div>
           <select id="cfg-vision-model-select" class="inquiry-textarea" style="height: 40px; cursor: pointer; color: #818cf8; font-size: 12px;">
             <!-- 由 app.js 根据所选服务商动态渲染 -->
@@ -512,8 +525,8 @@ void eval(char *cmdline) {
           </div>
           <div style="display: flex; align-items: center; gap: 10px;">
             <span style="font-size: 10px; color: #64748b;">0.0 (严密确定)</span>
-            <input id="cfg-temperature" type="range" min="0" max="1" step="0.05" value="0.3" style="flex: 1; accent-color: #6366f1; cursor: pointer;">
-            <span style="font-size: 10px; color: #64748b;">1.0 (发散探索)</span>
+            <input id="cfg-temperature" aria-label="采样温度" type="range" min="0" max="2" step="any" value="0.3" style="flex: 1; accent-color: #6366f1; cursor: pointer;">
+            <span style="font-size: 10px; color: #64748b;">2.0 (发散探索)</span>
           </div>
         </div>
 

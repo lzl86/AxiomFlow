@@ -9,6 +9,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 import server
 from config_store import ConfigError, read_config, sanitize_api_base, save_config
@@ -174,11 +175,25 @@ class ConfigApiTests(unittest.TestCase):
         self.assertEqual(self.provider.calls[-1][1], "Bearer test-only")
 
     def test_provider_diagnostics_and_redirects_do_not_pass_on_keys(self):
-        for suffix in ("/rejected", "/redirect"):
+        for suffix, error_type in (("/rejected", "auth_failed"), ("/redirect", "redirect")):
             result = self.request({"api_base": self.base + suffix, "api_key": "test-only"},
                                   "/api/test-connection")
             self.assertFalse(result["ok"])
+            self.assertEqual(result["error_type"], error_type)
         self.assertEqual(len(self.provider.calls), 2)
+
+    def test_connection_errors_are_distinct_and_recoverable(self):
+        for reason, expected in (
+            (TimeoutError("timed out"), "timeout"),
+            (ConnectionRefusedError(), "connection_refused"),
+            ("network unreachable", "network_error"),
+        ):
+            with patch.object(server, "open_model", side_effect=URLError(reason)):
+                result = self.request({"api_base": self.base}, "/api/test-connection")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error_type"], expected)
+        self.assertTrue(self.request({"api_base": self.base}, "/api/test-connection")["ok"])
+        self.assertEqual(self.provider.calls[-1][1], "Bearer test-only")
 
     def test_http_success_needs_an_actual_provider_response(self):
         request = {"api_base": self.base + "/incomplete"}

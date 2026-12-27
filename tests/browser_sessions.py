@@ -48,7 +48,7 @@ class SessionBrowserTests(unittest.TestCase):
 
     def ready(self, title):
         expect(self.page.locator("#current-session-title")).to_have_text(title)
-        self.page.wait_for_function("!document.body.inert")
+        self.page.locator("body:not([inert])").wait_for()
 
     def tearDown(self):
         self.assertEqual(self.errors, [])
@@ -150,6 +150,10 @@ class SessionBrowserTests(unittest.TestCase):
             self.page.locator("#save-error button").last.click()
         self.assertEqual(json.loads(output.value.path().read_text(encoding="utf-8"))["nodes"][0]["question"],
                          "Local")
+        self.page.get_by_role("button", name="另存为新课题").click()
+        self.ready("A（恢复副本）")
+        self.assertEqual(self.store.read(None)[1]["nodes"][0]["question"], "Local")
+        self.assertEqual(self.store.read(self.a)[1]["nodes"][0]["question"], "Elsewhere")
 
     def test_generation_after_switch_changes_only_original_session(self):
         self.inspect()

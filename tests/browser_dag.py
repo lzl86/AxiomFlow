@@ -1,10 +1,16 @@
 """End-to-end graph edits with real pointer events and disposable sessions."""
+import io
+import json
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
+import server
 from browser_support import launch_browser, run_app
 from session_store import atomic_write_json
+from test_evidence import make_pdf
 
 
 def drag(page, start, end):
@@ -23,19 +29,26 @@ def saved(response):
 
 
 class BrowserDagTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        cls.browser = launch_browser(stack.enter_context(sync_playwright()))
+        stack.callback(cls.browser.close)
+
     def setUp(self):
-        self.url, httpd = self.enterContext(run_app())
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.url, httpd = stack.enter_context(run_app())
         self.store = httpd.sessions
-        pw = self.enterContext(sync_playwright())
-        browser = launch_browser(pw)
-        self.addCleanup(browser.close)
-        self.page = browser.new_page(viewport={"width": 1680, "height": 1000})
+        self.page = self.browser.new_page(viewport={"width": 1680, "height": 1000})
+        stack.callback(self.page.close)
         self.page.set_default_timeout(6000)
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
         self.page.on("dialog", lambda dialog: (self.errors.append(dialog.message), dialog.dismiss()))
 
-    def open_graph(self, cyclic=False):
+    def open_graph(self, cyclic=False, annotations=None):
         sid, graph, _ = self.store.read(None)
         graph["nodes"] = [
             {"id": name, "kind": "question", "title": name, "question": f"Q-{name}",
@@ -47,9 +60,91 @@ class BrowserDagTests(unittest.TestCase):
         ]
         graph["activeDoc"] = {"name": "sample_paper.md", "type": "markdown",
                               "url": "/materials/sample_paper.md"}
+        if annotations is not None:
+            graph["annotations"] = annotations
         atomic_write_json(self.store.directory / f"{sid}.json", graph)
         self.page.goto(self.url)
         expect(self.page.locator(".edge-hitarea")).to_have_count(len(graph["edges"]))
+
+    def open_reader(self):
+        (server.MATERIALS_DIR / "paper.pdf").write_bytes(make_pdf(b"QUOTED_FACT"))
+        self.open_graph(annotations=[{
+            "id": "ann1", "docUrl": "/materials/paper.pdf", "page": 1,
+            "text": "QUOTED_FACT", "note": "WHY_QUESTION", "status": "confused",
+            "rects": [{"x": 0.1, "y": 0.25, "w": 0.1, "h": 0.05}],
+        }])
+        self.page.locator("#btn-toggle-reader").click()
+        self.page.select_option("#doc-selector", label="paper.pdf")
+        expect(self.page.locator("#pdf-slot-1 .textLayer")).to_contain_text("QUOTED_FACT")
+        self.prompts = []
+
+        def respond(req, timeout):
+            self.prompts.append(json.loads(req.data)["messages"][-1]["content"])
+            answer = {"choices": [{"message": {"content": f"reply-{len(self.prompts)}"}}]}
+            return io.BytesIO(json.dumps(answer).encode())
+
+        mock = patch.object(server, "open_model", respond)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_neighborhood_parent_is_explicit_and_removable(self):
+        self.open_reader()
+        page = self.page
+        select = page.locator("#inquiry-parent-select")
+        page.locator("#btn-neighborhood-probe").click()
+        expect(select).to_have_value("")
+        page.locator("#btn-submit-inquiry").click()
+        expect(page.locator("#nodes-container")).to_contain_text("reply-1")
+        self.assertNotIn("Q-a", self.prompts[0])
+        self.assertIn("QUOTED_FACT", self.prompts[0])
+        self.assertEqual(self.edges(), [("a", "b"), ("b", "c")])
+
+        # The chapter and toolbar entry points share the parent picker.
+        page.evaluate("window.openNeighborhoodInquiry(1, 'Chapter')")
+        expect(select).to_have_value(self.store.read(None)[1]["nodes"][-1]["id"])
+        select.select_option(value="")
+        page.locator("#btn-submit-inquiry").click()
+        expect(page.locator("#nodes-container")).to_contain_text("reply-2")
+        self.assertNotIn("reply-1", self.prompts[1])
+
+        page.evaluate("window.openNeighborhoodInquiry(1, 'Chapter')")
+        select.select_option(value="b")
+        page.locator("#btn-submit-inquiry").click()
+        expect(page.locator("#nodes-container")).to_contain_text("reply-3")
+        self.assertIn("Q-a", self.prompts[2])
+        self.assertIn("Q-b", self.prompts[2])
+        self.assertNotIn("Q-c", self.prompts[2])
+        self.assertEqual(self.edges()[-1][0], "b")
+
+        page.locator("#btn-open-inquiry").click()
+        expect(select).to_be_hidden()
+        page.locator("#inquiry-question-input").fill("Concept follow-up")
+        page.locator("#btn-submit-inquiry").click()
+        expect(page.locator("#nodes-container")).to_contain_text("reply-4")
+        self.assertIn("reply-3", self.prompts[3])
+        self.assertFalse(self.errors, self.errors)
+
+    def test_annotation_question_preserves_quote_and_note_after_reload(self):
+        self.open_reader()
+        page = self.page
+        page.locator("#btn-reader-annotations").click()
+        page.locator(".btn-card-canvas").click()
+        expect(page.locator("#node-edit-question")).to_have_value("WHY_QUESTION")
+        expect(page.locator("#inspector-content")).to_contain_text("QUOTED_FACT")
+        with page.expect_response(saved):
+            page.locator("#node-edit-question").fill("Edited question")
+        page.reload()
+        page.locator(".node .node-title").last.click()
+        page.locator("#btn-trigger-generate").click()
+        expect(page.locator("#nodes-container")).to_contain_text("reply-1")
+        self.assertIn("QUOTED_FACT", self.prompts[0])
+        self.assertIn("WHY_QUESTION", self.prompts[0])
+        self.assertIn("Edited question", self.prompts[0])
+        self.assertIn("paper.pdf (P.1)", self.prompts[0])
+        self.assertNotIn("Q-a", self.prompts[0])
+        page.locator(".node-source-anchor-badge").click()
+        expect(page.locator("#pdf-slot-1 .textLayer")).to_be_visible()
+        self.assertFalse(self.errors, self.errors)
 
     def edges(self):
         return [(e["source"], e["target"]) for e in self.store.read(None)[1]["edges"]]

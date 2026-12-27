@@ -80,6 +80,61 @@ export function buildDag(nodes, edges) {
   return { nodesById, incoming, outgoing, order };
 }
 
+/**
+ * 拓扑后序 DFS 遍历所有连入节点的上游祖先
+ */
+function traverseAncestors(startId, { nodesById, incoming }) {
+  if (!nodesById.has(startId)) throw new DagError('所选节点不存在');
+  const ordered = [];
+  const visited = new Set([startId]);
+  const visitedEdgeIds = new Set();
+  // 显式栈保留原 DFS 的入边顺序，深链不占用 JS 调用栈。
+  const stack = [{ id: startId, next: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const edge = incoming.get(frame.id)[frame.next++];
+    if (!edge) {
+      ordered.push(nodesById.get(frame.id));
+      stack.pop();
+      continue;
+    }
+    visitedEdgeIds.add(edge.id);
+    if (!visited.has(edge.source)) {
+      visited.add(edge.source);
+      stack.push({ id: edge.source, next: 0 });
+    }
+  }
+  return { ordered, visitedEdgeIds };
+}
+
+export function walkUpAncestors(startId, nodes, edges) {
+  return traverseAncestors(startId, buildDag(nodes, edges));
+}
+
+// Keep the field list and traversal in sync with graph_validation.generation_context.
+const GENERATION_FIELDS = [
+  'id', 'kind', 'title', 'question', 'excerpt', 'content', 'citation', 'code',
+  'language', 'location', 'registers', 'disassembly', 'stack', 'notes',
+  'source_anchor', 'annotation_note', 'annotation_ref'
+];
+const ANCESTOR_FIELDS = [...GENERATION_FIELDS, 'response', 'status'];
+
+export function generationContext(graph, nodeId) {
+  const dag = buildDag(graph.nodes, graph.edges);
+  const { ordered } = traverseAncestors(nodeId, dag);
+  const snapshot = ordered.map(node => {
+    const fields = node.id === nodeId ? GENERATION_FIELDS : ANCESTOR_FIELDS;
+    const inputs = {};
+    for (const key of fields) if (Object.hasOwn(node, key)) inputs[key] = node[key];
+    return [inputs, dag.incoming.get(node.id).map(e => [e.source, e.kind || 'solid'])];
+  });
+  // Object property order can change on a save. Edge order must remain significant.
+  return JSON.stringify(snapshot, (_, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
 /** Return a proposed edge list. Rejected drops leave the graph and undo stack intact. */
 export function planConnection(nodes, edges, candidate, previous = null) {
   const next = edges.slice();

@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from graph_validation import validate_graph
+from graph_validation import validate_graph, validate_records
 
 
 class SessionError(Exception):
@@ -100,8 +100,10 @@ def _index_at(path):
 
 def _read_graph(path):
     graph = read_json(path)
-    if not all(isinstance(graph.get(key), list) for key in ("nodes", "edges")):
-        raise SessionError(f"{path.name} 图谱格式损坏，已停止载入。", 500)
+    try:
+        validate_records(graph)
+    except ValueError as exc:
+        raise SessionError(f"{path.name} 载入失败，{exc}。原始文件已保留。", 500) from exc
     return graph
 
 
@@ -179,7 +181,7 @@ class SessionStore:
                     entry["unavailable"] = True
             return idx
 
-    def create(self, title):
+    def create(self, title, snapshot=None):
         title = _title(title)
         with self._lock:
             idx = _index_at(self.index)
@@ -189,6 +191,9 @@ class SessionStore:
                      "nodes": [{"id": "n_q_" + uid, "kind": "question", "title": title,
                                 "question": "", "response": "", "status": "idle",
                                 "x": 240, "y": 160}]}
+            if snapshot is not None:
+                validate_graph(snapshot)
+                graph = dict(snapshot, project=title)
             entry = self._metadata(sid, title, graph)
             self._seed(sid, graph)
             idx["sessions"].insert(0, entry)
@@ -261,7 +266,5 @@ class SessionStore:
     @staticmethod
     def _write(path, graph):
         validate_graph(graph)
-        if not isinstance(graph.get("annotations", []), list):
-            raise SessionError("批注必须为列表。")
         atomic_write_json(path, graph)
         return file_version(path)

@@ -40,6 +40,32 @@ test('combined changes must still form a DAG', () => {
   assert.throws(() => mergeGraphs(base, ours, theirs));
 });
 
+test('a remote answer cannot attach to a revised question or detached evidence', () => {
+  const [base, ours, theirs] = [fixture(), fixture(), fixture()];
+  theirs.nodes[0].response = 'a response';
+  theirs.nodes[0].status = 'done';
+  ours.nodes[0].question = 'new question';
+  assert.throws(() => mergeGraphs(base, ours, theirs), /上游证据/);
+  ours.nodes[0].question = base.nodes[0].question;
+  for (const g of [base, ours, theirs]) {
+    g.nodes.push({ id: 'paper', kind: 'material', excerpt: 'original' });
+    g.edges.push({ id: 'link', source: 'paper', target: 'q' });
+  }
+  ours.edges = [];
+  assert.throws(() => mergeGraphs(base, ours, theirs), /上游证据/);
+});
+
+test('reading positions for the same paper do not block edits in another tab', () => {
+  const [base, ours, theirs] = [fixture(), fixture(), fixture()];
+  base.activeDoc = { url: '/materials/a.pdf', currentPage: 1 };
+  ours.activeDoc = { ...base.activeDoc, currentPage: 2 };
+  theirs.activeDoc = { ...base.activeDoc, currentPage: 3 };
+  theirs.nodes[0].x = 66;
+  const merged = mergeGraphs(base, ours, theirs);
+  assert.equal(merged.activeDoc.currentPage, 2);
+  assert.equal(merged.nodes[0].x, 66);
+});
+
 function reply(body, tag, status = 200) {
   return new Response(JSON.stringify(body), { headers: { ETag: tag }, status });
 }

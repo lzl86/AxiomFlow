@@ -1,6 +1,6 @@
 // A graph snapshot and its ETag always travel together. Never reuse an ETag
 // across sessions, even when the server's default session changes in another tab.
-import { buildDag } from './dag.js';
+import { buildDag, generationContext } from './dag.js';
 
 export async function requestJson(url, options) {
   const response = await fetch(url, options);
@@ -56,15 +56,30 @@ function mergeRecords(base, local, remote, label) {
 // leave the local working copy intact until the user can recover it.
 export function mergeGraphs(base, local, remote) {
   const metadata = graph => {
-    const { nodes, edges, annotations, project, ...other } = graph;
+    const { nodes, edges, annotations, project, activeDoc, ...other } = graph;
     return other;
   };
   const result = mergeFields(...[base, local, remote].map(metadata));
   if (remote.project !== undefined) result.project = remote.project;
+  // Independent readers can scroll the same paper without blocking research edits.
+  const doc = local.activeDoc?.url && local.activeDoc.url === remote.activeDoc?.url
+    ? local.activeDoc : mergeValue(base.activeDoc, local.activeDoc, remote.activeDoc, '当前文献');
+  if (doc !== undefined) result.activeDoc = doc;
   for (const key of ['nodes', 'edges', 'annotations']) {
     result[key] = mergeRecords(base[key] || [], local[key] || [], remote[key] || [], key);
   }
   buildDag(result.nodes, result.edges);
+  // A response and its upstream evidence form a single semantic change, even
+  // when the conflicting edit was made on a different node or edge.
+  const previous = new Map(base.nodes.map(node => [node.id, node]));
+  for (const source of [local, remote]) {
+    for (const node of source.nodes) {
+      if (!node.response || node.response === previous.get(node.id)?.response) continue;
+      if (generationContext(source, node.id) !== generationContext(result, node.id)) {
+        throw new Error('回答对应的问题或上游证据已经变化，已暂停合并。');
+      }
+    }
+  }
   return result;
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildDag, DagError, focusedNodeIds, planConnection } from '../public/dag.js';
+import { buildDag, DagError, focusedNodeIds, generationContext, planConnection } from '../public/dag.js';
 import { walkUpAncestors, partitionContext, compilePrompt } from '../public/context_compiler.js';
 import { calculateSugiyamaLayout } from '../public/sugiyama_layout.js';
 
@@ -8,6 +8,59 @@ const node = (id, fields = {}) => ({ id, kind: 'question', question: id, ...fiel
 const edge = (source, target, id = source + '-' + target, kind = 'solid') =>
   ({ id, source, target, kind });
 const ids = nodes => nodes.map(n => n.id);
+
+test('generation snapshots include ordered indirect evidence and ignore unrelated edits', () => {
+  const graph = {
+    nodes: [
+      node('paper', { kind: 'material', excerpt: 'old' }),
+      node('a', { response: 'answer', source_anchor: { doc_name: 'p.pdf', excerpt: 'source' } }),
+      node('b'), node('target'), node('unrelated')
+    ],
+    edges: [edge('paper', 'a'), edge('a', 'b'), edge('b', 'target'),
+            edge('paper', 'target', 'ref', 'dashed'), edge('target', 'unrelated')]
+  };
+  const before = generationContext(graph, 'target');
+  assert.deepEqual(JSON.parse(before).map(([n]) => n.id), ['paper', 'a', 'b', 'target']);
+  Object.assign(graph.nodes[0], { x: 99, width: 640, isWrap: true });
+  graph.nodes[1].source_anchor = { excerpt: 'source', doc_name: 'p.pdf' };
+  Object.assign(graph.nodes[3], { response: 'new output', status: 'done' });
+  graph.nodes[4].question = 'irrelevant';
+  graph.nodes.reverse();
+  assert.equal(generationContext(graph, 'target'), before);
+  graph.nodes.reverse();
+  for (const change of [
+    g => g.nodes[0].excerpt = 'new',
+    g => g.nodes[1].response = 'new',
+    g => g.nodes[1].source_anchor.excerpt = 'new',
+    g => g.nodes[3].question = 'new',
+    g => g.edges.splice(1, 1),
+    g => g.edges.reverse(),
+    g => g.edges[3].kind = 'solid'
+  ]) {
+    const other = structuredClone(graph);
+    change(other);
+    assert.notEqual(generationContext(other, 'target'), before);
+  }
+  assert.throws(() => generationContext(graph, 'unknown'), DagError);
+});
+
+test('annotation excerpts, citations and personal notes stay distinct across follow-ups', () => {
+  const source = node('n_ann_1', {
+    excerpt: 'Selected sentence', citation: 'paper.pdf (P.5)', annotation_note: 'Initial note',
+    question: 'Revised question'
+  });
+  const target = node('target');
+  for (const [id, edges] of [['n_ann_1', []], ['target', [edge(source.id, target.id)]]]) {
+    const { fullText } = compilePrompt(partitionContext(id, [source, target], edges));
+    assert.match(fullText, /批注原文 · paper\.pdf \(P\.5\)/);
+    assert.match(fullText, /Selected sentence/);
+    assert.match(fullText, /个人笔记（非原文）：Initial note/);
+    assert.match(fullText, /Revised question/);
+  }
+  const material = { ...source, kind: 'material', annotation_ref: { id: 'ann_1' } };
+  const linked = partitionContext(target.id, [material, target], [edge(source.id, target.id)]);
+  assert.match(compilePrompt(linked).fullText, /Selected sentence\n个人笔记（非原文）：Initial note/);
+});
 
 test('new connections and rewires validate the proposed graph before editing', () => {
   const nodes = [node('a'), node('b'), node('c'), node('d')];

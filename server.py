@@ -11,6 +11,7 @@ import urllib.parse
 from pathlib import Path
 import uuid
 from session_store import SessionError, SessionStore, node_by_id
+from graph_validation import generation_context
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
@@ -39,11 +40,11 @@ MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
 
 def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
     """深度解析 API 与反向代理异常，提供人类可读的学术级诊断建议"""
-    err_str = str(e)
+    reason = getattr(e, "reason", e)
     res = {
         "ok": False,
         "error_type": "generic",
-        "error": err_str,
+        "error": "请求失败",
         "diagnostics": [],
         "api_base": api_base,
         "model": model
@@ -53,7 +54,11 @@ def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
         status_code = e.code
         # Do not relay provider response bodies. They may echo request credentials.
         e.close()
-        if status_code == 401:
+        if 300 <= status_code < 400:
+            res["error_type"] = "redirect"
+            res["error"] = "模型服务返回重定向，已停止转发密钥和请求内容"
+            res["diagnostics"] = ["请核实服务商提供的最终接口地址并直接填写该地址"]
+        elif status_code == 401:
             res["error_type"] = "auth_failed"
             res["error"] = "API 密钥认证失败 (401 Unauthorized)"
             res["diagnostics"] = [
@@ -84,29 +89,18 @@ def analyze_api_exception(e: Exception, api_base: str, model: str) -> dict:
             res["error"] = f"服务商返回 HTTP {status_code}"
             res["diagnostics"] = ["请检查服务商地址、模型和反代网关日志"]
             
-    elif isinstance(e, urllib.error.URLError) or "WinError 10061" in err_str or "ConnectionRefused" in err_str or "积极拒绝" in err_str:
-        res["error_type"] = "connection_refused"
-        is_local = "127.0.0.1" in api_base or "localhost" in api_base
-        if is_local:
-            res["error"] = f"本地反代/服务未启动 (目标计算机积极拒绝连接 [10061])"
-            res["diagnostics"] = [
-                f"系统尝试连接本地反代地址【{api_base}】，但本地端口未开启监听",
-                "若使用本地 OneAPI / NewAPI / 本地网关，请确认程序已运行（默认通常为 http://127.0.0.1:3000/v1）",
-                "若使用在线中转反代，请前往【⚙️ 引擎配置】将地址改为反代商提供的真实 HTTPS URL（如 https://api.xxx.com/v1）"
-            ]
-        else:
-            res["error"] = f"无法连接至反代服务器【{api_base}】"
-            res["diagnostics"] = [
-                "请检查反代域名或 IP 拼写是否正确",
-                "请检查网络连接是否正常，或反代服务器是否处于维护中"
-            ]
-    elif "timed out" in err_str.lower() or isinstance(e, socket.timeout):
+    elif isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
         res["error_type"] = "timeout"
-        res["error"] = f"连接反代服务器超时 (Timeout)"
-        res["diagnostics"] = [
-            f"请求地址【{api_base}】在设定时间内未响应",
-            "反代服务器网络延迟可能过高，或需检查代理与防火墙设置"
-        ]
+        res["error"] = "模型服务响应超时"
+        res["diagnostics"] = ["检查服务商状态和网络连接，稍后再试"]
+    elif isinstance(reason, ConnectionRefusedError):
+        res["error_type"] = "connection_refused"
+        res["error"] = "模型服务拒绝连接"
+        res["diagnostics"] = ["检查服务是否已启动，以及服务商地址和端口号是否正确"]
+    elif isinstance(e, urllib.error.URLError) or isinstance(reason, ConnectionError):
+        res["error_type"] = "network_error"
+        res["error"] = "无法连接到模型服务"
+        res["diagnostics"] = ["请检查接口域名、网络连接和代理配置", "使用 HTTPS 时请核对服务商证书"]
     else:
         res["error"] = str(e) if isinstance(e, ConfigError) else "请求失败，请检查接口配置和响应格式"
         res["diagnostics"] = [
@@ -196,7 +190,12 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "worker-src 'self' blob:; img-src 'self' blob: data:; font-src 'self' blob: data:; "
+            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'",
+        )
         super().end_headers()
 
     @property
@@ -301,7 +300,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
             data = _json_object(post_data or b"{}")
             sid = data.get("sessionId")
             if parsed.path == "/api/sessions/new":
-                result = self.sessions.create(data.get("title") or "新研究课题")
+                result = self.sessions.create(data.get("title") or "新研究课题", data.get("graph"))
             elif not sid:
                 raise SessionError("未指定课题。")
             elif parsed.path == "/api/sessions/switch":
@@ -383,6 +382,7 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
                 if req_data.get("revision") and req_data["revision"] != initial_version["revision"]:
                     raise SessionError("课题已更新，请确认上下文后重新生成。", 409)
                 original = node_by_id(initial, node_id)
+                inputs = generation_context(initial, node_id)
                 del initial
 
                 try:
@@ -446,9 +446,10 @@ class ThoughtDAGHandler(SimpleHTTPRequestHandler):
 
                 def complete(graph):
                     node = node_by_id(graph, node_id)
-                    if any(node.get(k) != original.get(k)
-                           for k in ("question", "response", "source_anchor")):
-                        raise SessionError("生成期间问题或答案已变化，未覆盖新内容。", 409)
+                    if (generation_context(graph, node_id) != inputs
+                            or node.get("response") != original.get("response")
+                            or node.get("status") != original.get("status")):
+                        raise SessionError("生成期间问题、上游证据或答案已变化，未覆盖新内容。", 409)
                     node.update(response=answer_text, status="done")
                     if source_anchor:
                         node["source_anchor"] = source_anchor

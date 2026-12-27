@@ -1,0 +1,163 @@
+"""Reader lifecycle regressions using generated, disposable documents only."""
+import io
+import unittest
+from contextlib import ExitStack
+
+from playwright.sync_api import expect, sync_playwright
+from pypdf import PdfReader, PdfWriter
+
+import server
+from browser_support import launch_browser, run_app
+from test_evidence import make_pdf
+
+
+def write_document(path, label, count=1):
+    reader = PdfReader(io.BytesIO(make_pdf(label.encode())))
+    writer = PdfWriter()
+    for _ in range(count):
+        writer.add_page(reader.pages[0])
+    writer.write(path)
+
+
+class ReaderBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = sync_playwright().start()
+        cls.browser = launch_browser(cls.engine)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.engine.stop()
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        url, httpd = stack.enter_context(run_app())
+        self.store = httpd.sessions
+        directory = server.MATERIALS_DIR
+        write_document(directory / "slow.pdf", "Slow PDF")
+        write_document(directory / "first.pdf", "First PDF", 32)
+        write_document(directory / "second.pdf", "Second PDF", 12)
+        (directory / "slow.md").write_text("Slow Markdown", encoding="utf-8")
+        (directory / "fast.md").write_text("Fast Markdown", encoding="utf-8")
+
+        def seed(graph):
+            graph["activeDoc"] = {"name": "sample_paper.md", "type": "markdown",
+                                  "title": "Sample", "url": "/materials/sample_paper.md"}
+            graph["annotations"] = [{
+                "id": "note1", "page": 1, "docUrl": "/materials/first.pdf",
+                "text": "First PDF", "status": "confused", "note": "Saved note",
+                "rects": [{"x": 0.05, "y": 0.45, "w": 0.25, "h": 0.055}],
+            }]
+
+        self.store.mutate("session_default", seed)
+        self.page = self.browser.new_page(viewport={"width": 1600, "height": 960})
+        stack.callback(self.page.close)
+        self.errors = []
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("dialog", lambda dialog: (self.errors.append(dialog.message), dialog.dismiss()))
+        self.page.set_default_timeout(6000)
+        self.page.goto(url)
+        self.page.locator("#btn-toggle-reader").click()
+        expect(self.page.locator("#paper-content")).not_to_be_empty()
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def select(self, name):
+        self.page.select_option("#doc-selector", label=name)
+
+    def test_stale_document_response_does_not_overwrite_selection(self):
+        for old, current, target, expected in [
+            ("slow.md", "fast.md", "#paper-content", "Fast Markdown"),
+            ("slow.pdf", "second.pdf", "#pdf-slot-1 .textLayer", "Second PDF"),
+        ]:
+            with self.subTest(current=current):
+                held = []
+                self.page.route("**/" + old, lambda route: held.append(route))
+                with self.page.expect_request("**/" + old):
+                    self.select(old)
+                self.select(current)
+                expect(self.page.locator(target)).to_contain_text(expected)
+                self.assertTrue(held)
+                for route in held:
+                    route.continue_()
+                # The obsolete request may finish or be cancelled. Observe the next
+                # autosave interval before checking both the screen and disk.
+                self.page.wait_for_timeout(750)
+                expect(self.page.locator("#doc-selector option:checked")).to_have_text(current)
+                expect(self.page.locator(target)).to_contain_text(expected)
+                self.assertEqual(self.store.read(None)[1]["activeDoc"]["name"], current)
+
+    def test_evict_distant_pages_and_restore_annotated_page(self):
+        self.select("first.pdf")
+        badge = self.page.locator('#pdf-slot-1 .pdf-ann-badge[data-ann-id="note1"]')
+        expect(badge).to_be_visible()
+
+        def jump(n):
+            slot = self.page.locator(f"#pdf-slot-{n}")
+            slot.evaluate("el => el.scrollIntoView({block:'start', behavior:'instant'})")
+            expect(slot.locator(".textLayer")).to_contain_text("First PDF")
+            expect(slot.locator("canvas")).to_be_in_viewport()
+
+        for page_num in (5, 9, 13, 17, 21, 25, 29):
+            jump(page_num)
+        expect(self.page.locator("#pdf-slot-1 .textLayer span")).to_have_count(0)
+        expect(self.page.locator("#pdf-slot-1 canvas")).to_be_hidden()
+        self.assertLessEqual(self.page.locator("#pdf-continuous-scroll canvas").evaluate_all(
+            "nodes => nodes.filter(c => c.width && c.height).length"
+        ), 6)
+        jump(1)
+        expect(badge).to_be_visible()
+        badge.click()
+        expect(self.page.locator("#bubble-note-input")).to_have_value("Saved note")
+        self.page.locator("#bubble-btn-close").click()
+        self.select("fast.md")
+        expect(self.page.locator("#paper-content")).to_contain_text("Fast Markdown")
+        expect(self.page.locator("#pdf-continuous-scroll .textLayer span")).to_have_count(0)
+
+    def test_zoom_relative_to_fit_and_isolated_per_document(self):
+        self.select("first.pdf")
+        first = self.page.locator("#pdf-slot-1 canvas")
+        expect(first).to_be_visible()
+        original = first.evaluate("c => c.clientWidth")
+        self.page.locator("#pdf-zoom-in").click()
+        expect(first).to_be_visible()
+        self.assertGreater(first.evaluate("c => c.clientWidth"), original)
+        self.assertTrue(self.page.locator("#pdf-view-container").evaluate(
+            "el => el.scrollWidth > el.clientWidth && getComputedStyle(el).overflowX === 'auto'"
+        ))
+        for _ in range(7):
+            self.page.locator("#pdf-zoom-out").click()
+        expect(self.page.locator("#pdf-zoom-level")).to_have_text("50%")
+        self.assertTrue(self.page.locator("#pdf-slot-2").evaluate(
+            "el => el.getBoundingClientRect().top >= el.previousElementSibling.getBoundingClientRect().bottom"
+        ))
+        self.select("second.pdf")
+        expect(self.page.locator("#pdf-slot-1 .textLayer")).to_contain_text("Second PDF")
+        self.assertAlmostEqual(first.evaluate("c => c.clientWidth"), original, delta=2)
+
+    def test_reopening_reader_does_not_copy_last_document_position(self):
+        self.select("first.pdf")
+        expect(self.page.locator("#pdf-slot-1 .textLayer")).to_contain_text("First PDF")
+        self.page.fill("#pdf-page-input", "6")
+        self.page.locator("#pdf-page-input").press("Enter")
+        expect(self.page.locator("#pdf-slot-6 canvas")).to_be_in_viewport()
+
+        def reopen():
+            self.page.locator("#btn-close-drawer").click()
+            self.page.locator("#btn-toggle-reader").click()
+
+        reopen()
+        self.select("second.pdf")
+        expect(self.page.locator("#pdf-slot-1 .textLayer")).to_contain_text("Second PDF")
+        expect(self.page.locator("#pdf-slot-1 canvas")).to_be_in_viewport()
+        reopen()
+        # Cover delayed smooth-scroll restoration and its debounced save.
+        self.page.wait_for_timeout(1400)
+        expect(self.page.locator("#pdf-page-input")).to_have_value("1")
+        expect(self.page.locator("#pdf-slot-1 canvas")).to_be_in_viewport()
+        doc = self.store.read(None)[1]["activeDoc"]
+        self.assertEqual(doc["name"], "second.pdf")
+        self.assertEqual(doc["currentPage"], 1)

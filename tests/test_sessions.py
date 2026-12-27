@@ -1,6 +1,7 @@
 """Exercise the real HTTP handler against a disposable graph store."""
 import concurrent.futures
 import http.client
+import io
 import json
 import subprocess
 import sys
@@ -154,6 +155,40 @@ class ApiTests(unittest.TestCase):
         self.request("/api/answer", {"nodeId": self.node, "response": "A", "sessionId": self.sid})
         self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["response"], "A")
         self.assertEqual(self.request("/api/graph")[0]["nodes"], [])
+
+    def test_generation_rechecks_inputs_but_allows_layout_changes(self):
+        def seed(graph):
+            graph["nodes"].append({"id": "source", "kind": "material", "excerpt": "before"})
+            graph["edges"].append({"id": "link", "source": "source", "target": self.node})
+
+        self.httpd.sessions.mutate(self.sid, seed)
+        payload = {"nodeId": self.node, "sessionId": self.sid, "prompt": "Use this source"}
+
+        def perform(change, status):
+            def model(request, timeout):
+                self.httpd.sessions.mutate(self.sid, change)
+                return io.BytesIO(b'{"choices":[{"message":{"content":"Result"}}]}')
+
+            with patch.object(server, "get_config", return_value={"api_base": "http://127.0.0.1:1/v1"}), \
+                    patch.object(server, "open_model", model):
+                self.request("/api/generate", payload, status=status)
+
+        perform(lambda graph: graph["nodes"][1].update(excerpt="after"), 409)
+        perform(lambda graph: graph["edges"].clear(), 409)
+        self.assertFalse(self.request(self.graph_url)[0]["nodes"][0]["response"])
+        perform(lambda graph: graph["nodes"][0].update(x=100), 200)
+        node = self.request(self.graph_url)[0]["nodes"][0]
+        self.assertEqual((node["response"], node["x"]), ("Result", 100))
+
+    def test_copy_recovery_validates_before_creating_anything(self):
+        self.request("/api/sessions/new", {"title": "invalid", "graph": {}}, status=400)
+        self.assertEqual(len(self.httpd.sessions.list_sessions()["sessions"]), 2)
+        graph = self.request(self.graph_url)[0]
+        graph["nodes"][0]["question"] = "local only"
+        result, _ = self.request("/api/sessions/new", {"title": "copy", "graph": graph})
+        self.assertNotEqual(result["activeId"], self.sid)
+        self.assertEqual(self.request("/api/graph")[0]["nodes"][0]["question"], "local only")
+        self.assertEqual(self.request(self.graph_url)[0]["nodes"][0]["question"], "")
 
     def test_bridge_uses_server_on_custom_port(self):
         bridge = Path(server.__file__).with_name("antigravity_bridge.py")

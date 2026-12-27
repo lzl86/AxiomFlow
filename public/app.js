@@ -1,3 +1,4 @@
+import { PdfPages } from './pdf_pages.js';
 import { GraphSession, requestJson } from './workspace.js';
 import { partitionContext, compilePrompt } from './context_compiler.js';
 import { calculateSugiyamaLayout } from './sugiyama_layout.js';
@@ -120,6 +121,7 @@ function showToastNotification(htmlText, onUndo = null) {
 // 概念询问上下文缓存
 let inquiryParentNode = null;
 let neighborhoodActiveContext = null;
+let inquiryRequest = 0;
 
 const world = document.getElementById('canvas-world');
 const svgEdges = document.getElementById('svg-edges');
@@ -149,8 +151,13 @@ async function init() {
 // 主题管理 (浅色 / 深色模式及本地持久化)
 // ==========================================
 function initTheme() {
-  const savedTheme = localStorage.getItem('axiomflow_theme') || 'dark';
-  applyTheme(savedTheme);
+  let theme = 'dark';
+  try {
+    if (localStorage.getItem('axiomflow_theme') === 'light') theme = 'light';
+  } catch {
+    // The workspace also runs in browsers that block persistent site storage.
+  }
+  applyTheme(theme);
 
   const btnToggleTheme = document.getElementById('btn-toggle-theme');
   if (btnToggleTheme) {
@@ -164,7 +171,11 @@ function initTheme() {
 
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem('axiomflow_theme', theme);
+  try {
+    localStorage.setItem('axiomflow_theme', theme);
+  } catch {
+    // Keep the selected theme for this page even when persistence is disabled.
+  }
   const themeIcon = document.getElementById('theme-icon');
   const btnToggleTheme = document.getElementById('btn-toggle-theme');
   if (themeIcon) {
@@ -176,18 +187,21 @@ function applyTheme(theme) {
 }
 
 // 加载配置
-async function loadConfig() {
+async function loadConfig(notify = false) {
   try {
-    const res = await fetch('/api/config');
+    const res = await fetch('/api/config', { cache: 'no-store' });
     const config = await res.json();
-    if (!res.ok) throw new Error(config.error || '读取配置失败');
+    if (!res.ok || !config.api_base || !config.model) throw new Error(config.error || '读取配置失败');
     currentConfig = config;
     updateStatus(formatModelStatusText(currentConfig));
     const inquiryModelEl = document.getElementById('inquiry-model-name');
     if (inquiryModelEl) inquiryModelEl.innerText = currentConfig.model;
+    return true;
   } catch (e) {
     updateStatus("加载配置失败，" + e.message);
     console.warn("加载配置失败:", e);
+    if (notify) alert('无法读取当前配置。请检查本地服务和 config.json 后重新打开设置。\n' + e.message);
+    return false;
   }
 }
 
@@ -206,8 +220,8 @@ function activateWorkspace(next) {
   inquiryParentNode = null;
   neighborhoodActiveContext = null;
   inquiryModal.style.display = 'none';
-  currentPdfUserScale = null;
-  lastSavedPdfScrollTop = 0;
+  zoomRatio = 1;
+  lastSavedPdfScrollTop = null;
   selectedNodeId = null;
   workspace = next;
   graph = next.graph;
@@ -253,8 +267,10 @@ function showSaveError(message) {
     banner = document.createElement('div');
     banner.id = 'save-error';
     banner.setAttribute('role', 'alert');
-    banner.innerHTML = '<span></span><button class="btn">重试保存</button><button class="btn">导出副本</button>';
-    const [retry, download] = banner.querySelectorAll('button');
+    banner.innerHTML = '<span></span><button class="btn">重试保存</button><button class="btn">另存为新课题</button><button class="btn">放弃本地修改</button><button class="btn">导出副本</button>';
+    const [retry, fork, discard, download] = banner.querySelectorAll('button');
+    fork.onclick = () => recoverWorkspace(true);
+    discard.onclick = () => recoverWorkspace(false);
     retry.onclick = () => saveGraph();
     download.onclick = () => {
       const file = new Blob([JSON.stringify(graph, null, 2)], { type: 'application/json' });
@@ -267,6 +283,43 @@ function showSaveError(message) {
     document.body.appendChild(banner);
   }
   banner.querySelector('span').textContent = `未保存 · ${message}`;
+}
+
+async function recoverWorkspace(asCopy) {
+  if (switching || workspace.pending) return;
+  if (!asCopy && !confirm('放弃当前未保存的编辑并载入磁盘版本？建议先导出副本。')) return;
+  switching = true;
+  document.body.inert = true;
+  clearTimeout(saveTimer);
+  clearTimeout(breakpointSaveTimer);
+  clearTimeout(noteDebounceTimer);
+  try {
+    let target = currentSessionId;
+    if (asCopy) {
+      const title = (graph.project || '未命名课题') + '（恢复副本）';
+      const data = await requestJson('/api/sessions/new', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, graph })
+      });
+      target = data.activeId;
+    } else {
+      const index = await requestJson('/api/sessions');
+      if (!index.sessions.some(row => row.id === target)) target = index.activeId;
+    }
+    const next = await GraphSession.open(target, acceptWorkspaceUpdate);
+    activateWorkspace(next);
+    renderNodes();
+    requestAnimationFrame(() => renderEdges());
+    await loadSessionsListOnly();
+    await restoreSessionActiveDoc();
+    showToastNotification(asCopy ? '本地修改已保存在独立课题中' : '已载入磁盘版本');
+  } catch (error) {
+    showSaveError(error.message);
+  } finally {
+    document.body.inert = false;
+    switching = false;
+  }
 }
 
 let saveTimer = null;
@@ -314,7 +367,10 @@ function startVersionPolling() {
       if (canRefresh() && session.tag !== `"${data.revision}"`) await session.refresh(canRefresh);
     } catch (error) {
       if (session === workspace && error.status === 404) {
-        updateStatus('课题已在其他窗口删除，请切换课题。');
+        if (sessionsList.some(row => row.id === session.id)) {
+          await loadSessionsListOnly();
+          showToastNotification('课题已在其他窗口删除。可导出当前内容，或切换课题。');
+        }
       }
     } finally {
       polling = false;
@@ -398,15 +454,16 @@ function createNodeElement(node, incomingCount) {
     : `上下文流入 (在此释放连线)`;
   const inPortClass = incomingCount > 0 ? 'port in has-incoming' : 'port in';
 
-  const anchorBadgeHtml = node.source_anchor
+  const anchor = node.source_anchor || node.annotation_ref;
+  const anchorBadgeHtml = anchor?.doc_name
     ? '<button type="button" class="node-source-anchor-badge"></button>' : '';
 
   div.innerHTML = `
-    <div class="${inPortClass}" data-port="in" data-node="${node.id}" title="${inPortTitle}"></div>
-    <div class="port out" data-port="out" data-node="${node.id}" title="上下文流出 (按住拖拽连线)"></div>
+    <div class="${inPortClass}" data-port="in" data-node="${escapeHtml(node.id)}" title="${inPortTitle}"></div>
+    <div class="port out" data-port="out" data-node="${escapeHtml(node.id)}" title="上下文流出 (按住拖拽连线)"></div>
     <div class="node-header">
       <div class="node-title-group">
-        <span class="node-badge badge-${node.kind}">${kindNames[node.kind] || node.kind}</span>
+        <span class="node-badge badge-${escapeHtml(node.kind)}">${escapeHtml(Object.hasOwn(kindNames, node.kind) ? kindNames[node.kind] : node.kind || '节点')}</span>
         <span class="node-title">${escapeHtml(node.title || '未命名节点')}</span>
       </div>
       <div style="display: flex; align-items: center; gap: 4px;">
@@ -419,15 +476,17 @@ function createNodeElement(node, incomingCount) {
     <div class="node-content">
       ${node.kind === 'material' 
         ? `${node.imageUrl ? `<div style="margin-bottom: 8px; text-align: center; background: #ffffff; padding: 4px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.2); box-shadow: 0 2px 8px rgba(0,0,0,0.5);"><img src="${node.imageUrl}" style="max-width: 100%; max-height: 180px; object-fit: contain; display: block; margin: 0 auto;" alt="原版公式切片"></div>` : ''}
-           ${node.ocrStatus === 'pending' ? `<div style="font-size: 11px; color: #38bdf8; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(56, 189, 248, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(56, 189, 248, 0.4);"><span>正在反编译公式...</span><button onclick="retryOcrFormula('${node.id}', event)" class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.5);" title="若时间过长可点击重试">重试</button></div>` : ''}
-           ${node.ocrStatus === 'failed' ? `<div style="font-size: 11px; color: #f87171; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(239, 68, 68, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(239, 68, 68, 0.4);"><span>反编译未完成</span><button onclick="retryOcrFormula('${node.id}', event)" class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5);">重新解析</button></div>` : ''}
-           <blockquote>${renderMarkdown(node.excerpt || node.content || '')}</blockquote>
+           ${node.ocrStatus === 'pending' ? `<div style="font-size: 11px; color: #38bdf8; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(56, 189, 248, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(56, 189, 248, 0.4);"><span>正在反编译公式...</span><button type="button" data-retry-ocr class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.5);" title="若时间过长可点击重试">重试</button></div>` : ''}
+           ${node.ocrStatus === 'failed' ? `<div style="font-size: 11px; color: #f87171; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; background: rgba(239, 68, 68, 0.1); padding: 3px 6px; border-radius: 4px; border: 1px dashed rgba(239, 68, 68, 0.4);"><span>反编译未完成</span><button type="button" data-retry-ocr class="btn" style="padding: 1px 6px; font-size: 10px; background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5);">重新解析</button></div>` : ''}
+           ${anchorBadgeHtml}
+           <blockquote>${renderMarkdown(node.excerpt ?? node.content ?? '')}</blockquote>
+           ${node.annotation_note ? `<div>个人笔记 · ${escapeHtml(node.annotation_note)}</div>` : ''}
            ${node.citation ? `<div class="citation-chip">出处: ${escapeHtml(node.citation)}</div>` : ''}`
         : node.kind === 'source_code'
         ? `<div class="code-block-wrapper" style="margin-top: 0; margin-bottom: 6px;">
              <div class="code-block-header">
                <span class="code-lang-tag">${escapeHtml((node.language || 'c').toUpperCase())}</span>
-               <button class="code-copy-btn" onclick="copySnippetText('${node.id}', event)">复制</button>
+               <button class="code-copy-btn" type="button" data-copy-snippet>复制</button>
              </div>
              <pre class="code-pre" style="max-height: 180px;">${highlightCode(node.code || node.content || '', node.language || 'c')}</pre>
            </div>
@@ -444,7 +503,7 @@ function createNodeElement(node, incomingCount) {
            ` : ''}
            ${node.notes ? `<div style="font-size: 11px; color: #94a3b8; margin-top: 6px; font-style: italic;">备注: ${escapeHtml(node.notes)}</div>` : ''}`
         : node.kind === 'tracer'
-        ? `<div class="tracer-container" id="tracer-host-${node.id}"></div>`
+        ? `<div class="tracer-container" id="tracer-host-${escapeHtml(node.id)}"></div>`
         : `${anchorBadgeHtml}
            <div class="card-question-text" style="font-weight: 600; color: var(--text-primary); line-height: 1.45; cursor: text;" title="点击可直接在右侧面板编辑问题">${renderMarkdown(node.question || '<em>(点击在此输入具体科研问题...)</em>')}</div>
            <div class="markdown-body" style="margin-top: 8px;">${isGenerating ? '<span style="color: #38bdf8;">模型正在深度严密推演中...</span>' : renderMarkdown(node.response || '(点击右侧请求生成)')}</div>`
@@ -457,11 +516,17 @@ function createNodeElement(node, incomingCount) {
     </div>
   `;
 
+  div.querySelector('[data-retry-ocr]')?.addEventListener('click', event => {
+    window.retryOcrFormula(node.id, event);
+  });
+  div.querySelector('[data-copy-snippet]')?.addEventListener('click', event => {
+    window.copySnippetText(node.id, event);
+  });
   const anchorBadge = div.querySelector('.node-source-anchor-badge');
-  if (anchorBadge && node.source_anchor) {
-    const name = String(node.source_anchor.doc_name || '文献');
+  if (anchorBadge && anchor) {
+    const name = String(anchor.doc_name);
     const shortName = name.length > 14 ? name.slice(0, 14) + '…' : name;
-    anchorBadge.textContent = `${shortName} · ${evidencePages(node.source_anchor)} · 跳转查阅`;
+    anchorBadge.textContent = `${shortName} · ${evidencePages(anchor)} · 跳转查阅`;
     anchorBadge.title = `查看《${name}》原文`;
     anchorBadge.onclick = event => window.jumpToNodeSourceAnchor(node.id, event);
   }
@@ -558,7 +623,7 @@ function createNodeElement(node, incomingCount) {
 
   if (node.kind === 'tracer') {
     setTimeout(() => {
-      const tracerHost = div.querySelector(`#tracer-host-${node.id}`);
+      const tracerHost = div.querySelector('.tracer-container');
       if (tracerHost) {
         const tracerName = node.tracer || 'socket_lifecycle';
         import(`/tracers/${tracerName}.js?t=${Date.now()}`)
@@ -873,7 +938,7 @@ function updateContextInspector() {
     <div style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
         <span style="font-size: 11px; font-weight: 700; color: #818cf8; text-transform: uppercase;">课题即时编辑</span>
-        <span style="font-size: 11px; color: #64748b; font-family: monospace;">ID: <code>${node.id}</code></span>
+        <span style="font-size: 11px; color: #64748b; font-family: monospace;">ID: <code>${escapeHtml(node.id)}</code></span>
       </div>
 
       <div style="margin-bottom: 10px;">
@@ -884,7 +949,7 @@ function updateContextInspector() {
       ${node.kind === 'material' ? `
         <div style="margin-bottom: 10px;">
           <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">文献证据正文：</label>
-          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="在此输入文献证据片段...">${escapeHtml(node.excerpt || node.content || '')}</textarea>
+          <textarea id="node-edit-excerpt" class="inquiry-textarea" rows="3" placeholder="在此输入文献证据片段...">${escapeHtml(node.excerpt ?? node.content ?? '')}</textarea>
         </div>
         <div>
           <label style="font-size: 11px; font-weight: 600; color: #94a3b8; display: block; margin-bottom: 4px;">文献出处标签：</label>
@@ -986,6 +1051,13 @@ function updateContextInspector() {
       只纳入能沿连线到达当前节点的上游内容。已有回答中的引用文字仍会保留。
     </div>
 
+    ${node.annotation_ref || node.id.startsWith('n_ann_') ? `
+      <details open style="margin-bottom: 12px;">
+        <summary>批注出处 · ${escapeHtml(node.citation || '未记录出处')}</summary>
+        ${node.kind === 'question' ? `<blockquote>${escapeHtml(node.excerpt || '')}</blockquote>` : ''}
+        ${node.annotation_note ? `<div style="white-space: pre-wrap;">个人笔记 · ${escapeHtml(node.annotation_note)}</div>` : ''}
+      </details>
+    ` : ''}
     ${node.source_anchor ? `
       <details style="margin-bottom: 12px; font-size: 12px;">
         <summary style="cursor: pointer;">随问题发送的文献原文 · ${escapeHtml(node.source_anchor.doc_name || '')}</summary>
@@ -1010,7 +1082,7 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.title = e.target.value.trim() || '未命名课题';
-        const titleEl = document.querySelector(`.node[data-id="${node.id}"] .node-title`);
+        const titleEl = nodeElements.get(node.id)?.querySelector('.node-title');
         if (titleEl) titleEl.innerText = liveNode.title;
       }
       debouncedSave();
@@ -1024,7 +1096,7 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.code = e.target.value;
-        const pre = document.querySelector(`.node[data-id="${node.id}"] .code-pre`);
+        const pre = nodeElements.get(node.id)?.querySelector('.code-pre');
         if (pre) pre.innerHTML = highlightCode(liveNode.code || '', liveNode.language || 'c');
       }
       debouncedSave();
@@ -1038,9 +1110,9 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.language = e.target.value;
-        const tag = document.querySelector(`.node[data-id="${node.id}"] .code-lang-tag`);
+        const tag = nodeElements.get(node.id)?.querySelector('.code-lang-tag');
         if (tag) tag.innerText = (liveNode.language || 'c').toUpperCase();
-        const pre = document.querySelector(`.node[data-id="${node.id}"] .code-pre`);
+        const pre = nodeElements.get(node.id)?.querySelector('.code-pre');
         if (pre) pre.innerHTML = highlightCode(liveNode.code || '', liveNode.language || 'c');
       }
       debouncedSave();
@@ -1054,7 +1126,7 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.location = e.target.value;
-        const locBadge = document.querySelector(`.node[data-id="${node.id}"] .probe-loc-badge`);
+        const locBadge = nodeElements.get(node.id)?.querySelector('.probe-loc-badge');
         if (locBadge) locBadge.innerText = `断点: ${liveNode.location}`;
       }
       debouncedSave();
@@ -1101,7 +1173,7 @@ function updateContextInspector() {
         if (liveNode.status === 'done') {
           liveNode.status = 'pending';
         }
-        const qEl = document.querySelector(`.node[data-id="${node.id}"] .card-question-text`);
+        const qEl = nodeElements.get(node.id)?.querySelector('.card-question-text');
         if (qEl) qEl.innerHTML = renderMarkdown(liveNode.question || '<em>(点击右侧输入问题...)</em>');
         // 实时重编译当前 Prompt 预估
         const p = partitionContext(node.id, graph.nodes, graph.edges);
@@ -1122,7 +1194,7 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.excerpt = e.target.value;
-        const bq = document.querySelector(`.node[data-id="${node.id}"] .node-content blockquote`);
+        const bq = nodeElements.get(node.id)?.querySelector('.node-content blockquote');
         if (bq) bq.innerHTML = renderMarkdown(liveNode.excerpt || '');
       }
       debouncedSave();
@@ -1134,7 +1206,7 @@ function updateContextInspector() {
       const liveNode = graph.nodes.find(n => n.id === node.id);
       if (liveNode) {
         liveNode.citation = e.target.value;
-        const chip = document.querySelector(`.node[data-id="${node.id}"] .citation-chip`);
+        const chip = nodeElements.get(node.id)?.querySelector('.citation-chip');
         if (chip) chip.innerText = `出处: ${liveNode.citation}`;
       }
       debouncedSave();
@@ -1296,8 +1368,10 @@ function extractConceptsFromNode(node) {
 
 // 打开“概念询问与展开”对话框
 function openConceptInquiryModal(node, initialConcept = null) {
+  inquiryRequest++;
   inquiryParentNode = node;
   neighborhoodActiveContext = null;
+  document.getElementById('btn-submit-inquiry').textContent = '创建追问分支';
   const banner = document.getElementById('inquiry-neighborhood-banner');
   if (banner) banner.style.display = 'none';
 
@@ -1349,11 +1423,14 @@ function openConceptInquiryModal(node, initialConcept = null) {
 // 提交概念询问并生成新分支
 async function submitConceptInquiry() {
   const isNeighborhood = Boolean(neighborhoodActiveContext);
-  let parentNode = inquiryParentNode;
-  if (!parentNode && isNeighborhood) {
-    parentNode = graph.nodes.length > 0 ? graph.nodes[0] : null;
+  const parentId = isNeighborhood
+    ? document.getElementById('inquiry-parent-select').value
+    : inquiryParentNode?.id;
+  const parentNode = parentId ? graph.nodes.find(node => node.id === parentId) : null;
+  if (!parentNode && (parentId || !isNeighborhood)) {
+    alert('关联节点已不存在，请重新选择上游节点或独立研读。');
+    return;
   }
-  if (!parentNode && !isNeighborhood) return;
 
   const textarea = document.getElementById('inquiry-question-input');
   const userQuestion = textarea.value.trim();
@@ -1374,8 +1451,16 @@ async function submitConceptInquiry() {
   const newId = `n_inquiry_${Date.now()}`;
   const shouldAutoAsk = document.getElementById('inquiry-auto-ask').checked;
 
-  const posX = parentNode ? parentNode.x + 460 : 320;
-  const posY = parentNode ? parentNode.y + (Math.random() * 60 - 30) : 220;
+  const posX = parentNode ? (parentNode.x ?? 100) + 460 : 100;
+  let posY = parentNode?.y ?? 80;
+  // Independent inquiries have no parent to offset from. Reserve an empty row.
+  for (const other of [...graph.nodes].sort((a, b) => a.y - b.y)) {
+    if (!Number.isFinite(other.x) || !Number.isFinite(other.y)) continue;
+    const el = nodeElements.get(other.id);
+    if (other.x >= posX + 380 || other.x + (el?.offsetWidth || 360) + 20 <= posX) continue;
+    if (other.y >= posY + 260) break;
+    posY = Math.max(posY, other.y + (el?.offsetHeight || 240) + 36);
+  }
 
   const newNode = {
     id: newId,
@@ -1402,6 +1487,7 @@ async function submitConceptInquiry() {
   requestAnimationFrame(() => renderEdges());
   selectNode(newId);
   inquiryModal.style.display = 'none';
+  inquiryParentNode = null;
 
   neighborhoodActiveContext = null;
   const banner = document.getElementById('inquiry-neighborhood-banner');
@@ -1411,15 +1497,12 @@ async function submitConceptInquiry() {
 }
 
 // 抽屉展开与选项卡切换 (保持上次阅读位置)
-let lastSavedPdfScrollTop = 0;
+let lastSavedPdfScrollTop = null;
 
 function openDrawer(tab) {
-  // 1. 若当前在阅读器中，先记住物理滚动位置
-  const pdfViewContainer = document.getElementById('pdf-view-container');
-  if (pdfViewContainer && currentDocMode === 'pdf' && pdfViewContainer.scrollTop > 0) {
-    lastSavedPdfScrollTop = pdfViewContainer.scrollTop;
+  if (activeTab === 'reader' && currentPdfDoc) {
+    lastSavedPdfScrollTop = document.getElementById('pdf-view-container').scrollTop;
   }
-
   activeTab = tab;
   drawer.classList.add('open');
 
@@ -1439,17 +1522,14 @@ function openDrawer(tab) {
     if (btnCompact) btnCompact.classList.remove('active');
     if (btnWide) btnWide.classList.remove('active');
     
-    // 切换进入文献阅读器时，无损恢复之前停留的精确滚动位置
-    setTimeout(() => {
-      if (currentDocMode === 'pdf' && currentPdfDoc && pdfViewContainer) {
-        const targetScroll = lastSavedPdfScrollTop || (graph.activeDoc ? graph.activeDoc.scrollTop : 0);
-        if (targetScroll > 0) {
-          pdfViewContainer.scrollTop = targetScroll;
-        } else if (currentPdfPageNum > 1) {
-          scrollToPage(currentPdfPageNum, false);
-        }
-      }
-    }, 50);
+    const current = reader;
+    requestAnimationFrame(() => {
+      if (reader !== current || !currentPdfDoc || !pdfPages) return;
+      const scroller = document.getElementById('pdf-view-container');
+      const top = lastSavedPdfScrollTop ?? graph.activeDoc?.scrollTop;
+      if (top != null) scroller.scrollTop = top;
+      else scrollToPage(currentPdfPageNum, false);
+    });
   }
   document.querySelectorAll('.drawer-tab').forEach(el => {
     el.classList.toggle('active', el.dataset.tab === tab);
@@ -1460,7 +1540,7 @@ function openDrawer(tab) {
 
 function closeDrawer() {
   const pdfViewContainer = document.getElementById('pdf-view-container');
-  if (pdfViewContainer && currentDocMode === 'pdf' && pdfViewContainer.scrollTop > 0) {
+  if (pdfViewContainer && currentDocMode === 'pdf' && activeTab === 'reader') {
     lastSavedPdfScrollTop = pdfViewContainer.scrollTop;
   }
   drawer.classList.remove('open');
@@ -1477,12 +1557,12 @@ function closeDrawer() {
 let currentDocMode = 'markdown'; // 'markdown' | 'pdf'
 let currentPdfDoc = null;
 let currentPdfPageNum = 1;
-let currentPdfScale = 1.15;
+let reader = null;
+let pdfPages = null;
+let cancelSnip = () => {};
 let currentDocTitle = '文献原文';
-let currentPdfUserScale = null; // null 表示自动满宽自适应 (Fit-Width)
-let pdfSlotsMap = new Map();
-let pdfPageObserver = null;
-let pdfVisibilityObserver = null;
+let zoomRatio = 1;
+let resizePdfTimer = null;
 let materialsCatalog = [];
 let isRestoringBreakpoint = false;
 let breakpointSaveTimer = null;
@@ -1625,7 +1705,9 @@ function renderDocSelectorOptions() {
 async function switchActiveDocument(docInfo, resetProgress = false) {
   if (!docInfo || !docInfo.url) return;
 
-  if (!graph.activeDoc) graph.activeDoc = {};
+  if (!graph.activeDoc || graph.activeDoc.url !== docInfo.url) {
+    graph.activeDoc = { drawerWidth: drawer.style.width };
+  }
   graph.activeDoc.url = docInfo.url;
   graph.activeDoc.type = docInfo.type || (docInfo.url.toLowerCase().endsWith('.pdf') ? 'pdf' : 'markdown');
   graph.activeDoc.name = docInfo.name || docInfo.title;
@@ -1708,24 +1790,57 @@ async function handleUploadMaterialFile(file) {
 }
 
 // 保存阅读断点状态（防抖无感写入图谱元数据）
-function saveReadingBreakpoint() {
-  if (isRestoringBreakpoint || !graph) return;
+function rememberReadingPosition() {
   clearTimeout(breakpointSaveTimer);
-  breakpointSaveTimer = setTimeout(() => {
-    if (!graph.activeDoc) graph.activeDoc = {};
-    const viewContainer = document.getElementById('pdf-view-container');
-    const mdContainer = document.getElementById('paper-content');
+  breakpointSaveTimer = null;
+  if (isRestoringBreakpoint || !graph.activeDoc || !reader || reader.session !== workspace) return;
+  const doc = graph.activeDoc;
+  if (currentDocMode === 'pdf' && pdfPages?.slots.size) {
+    const scroller = document.getElementById('pdf-view-container');
+    if (!scroller.clientWidth) return;
+    const pos = pdfPosition();
+    doc.currentPage = pos.page;
+    doc.pageOffset = pos.offset;
+    doc.scrollTop = lastSavedPdfScrollTop = scroller.scrollTop;
+    doc.zoomRatio = zoomRatio;
+    delete doc.userScale;
+  } else if (currentDocMode === 'markdown') {
+    doc.scrollTop = document.getElementById('paper-content').scrollTop;
+  } else return;
+  doc.drawerWidth = drawer.style.width;
+  debouncedSave();
+}
 
-    if (currentDocMode === 'pdf' && viewContainer) {
-      graph.activeDoc.currentPage = currentPdfPageNum;
-      graph.activeDoc.scrollTop = viewContainer.scrollTop;
-      graph.activeDoc.userScale = currentPdfUserScale;
-    } else if (mdContainer) {
-      graph.activeDoc.scrollTop = mdContainer.scrollTop;
-    }
-    graph.activeDoc.drawerWidth = drawer.style.width;
-    debouncedSave();
-  }, 300);
+function saveReadingBreakpoint() {
+  if (isRestoringBreakpoint || !reader || reader.session !== workspace) return;
+  clearTimeout(breakpointSaveTimer);
+  breakpointSaveTimer = setTimeout(rememberReadingPosition, 250);
+}
+
+function startReading(mode, title) {
+  clearTimeout(breakpointSaveTimer);
+  clearTimeout(resumeBannerTimer);
+  clearTimeout(resizePdfTimer);
+  document.getElementById('reader-resume-banner').style.display = 'none';
+  document.getElementById('reader-annotation-toolbar').style.display = 'none';
+  pendingAnnotationSelection = null;
+  closeNoteBubble();
+  cancelSnip();
+  reader?.controller.abort();
+  pdfPages?.dispose();
+  pdfPages = null;
+  reader?.loading?.destroy().catch(() => {});
+  reader = { session: workspace, controller: new AbortController() };
+  currentPdfDoc = null;
+  currentPdfOutline = [];
+  currentPdfPageNum = 1;
+  lastSavedPdfScrollTop = null;
+  isRestoringBreakpoint = true;
+  currentDocTitle = title;
+  switchDocMode(mode);
+  document.getElementById('pdf-outline-tree').replaceChildren();
+  document.getElementById('paper-content').replaceChildren();
+  return reader;
 }
 
 function switchDocMode(mode) {
@@ -1746,86 +1861,64 @@ function switchDocMode(mode) {
 }
 
 async function loadMarkdownDocument(url, docTitle, savedState = null) {
+  const current = startReading('markdown', docTitle);
   const container = document.getElementById('paper-content');
   try {
-    switchDocMode('markdown');
-    currentDocTitle = docTitle;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: current.controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
+    if (current !== reader) return;
     container.innerHTML = renderMarkdown(text);
-    if (savedState && savedState.scrollTop) {
-      container.scrollTop = savedState.scrollTop;
-    }
+    container.scrollTop = savedState?.scrollTop || 0;
     updateStatus(`已载入文献: ${docTitle}`);
-  } catch (e) {
-    container.innerText = "暂无文献内容，请上传文献或从下拉菜单选择文档。";
+  } catch (error) {
+    if (current !== reader) return;
+    container.textContent = `文献未能载入（${error.message}），请选择其他文献或重新上传。`;
+  } finally {
+    if (current === reader) isRestoringBreakpoint = false;
   }
 }
 
 let currentPdfOutline = [];
 
 async function loadPdfDocument(source, docTitle, savedState = null) {
-  if (!window.pdfjsLib) {
-    alert("PDF 渲染引擎组件正在准备中，请刷新页面重试。");
-    return;
-  }
-
+  const current = startReading('pdf', docTitle);
   try {
-    savedState = savedState ? { ...savedState } : null;
-    clearTimeout(breakpointSaveTimer);
-    isRestoringBreakpoint = true;
-    updateStatus(`正在载入文献 PDF: ${docTitle} ...`);
-    switchDocMode('pdf');
-    currentDocTitle = docTitle;
-
-    if (savedState && savedState.userScale) {
-      currentPdfUserScale = savedState.userScale;
-    }
-    if (savedState && savedState.drawerWidth) {
-      drawer.style.width = savedState.drawerWidth;
-    }
-
-    const loadingTask = window.pdfjsLib.getDocument(source);
-    currentPdfDoc = await loadingTask.promise;
-    
-    const targetPage = (savedState && savedState.currentPage) ? savedState.currentPage : 1;
-    currentPdfPageNum = targetPage;
-
-    const countEl = document.getElementById('pdf-page-count');
-    if (countEl) countEl.innerText = currentPdfDoc.numPages;
-
-    const pageInput = document.getElementById('pdf-page-input');
-    if (pageInput) {
-      pageInput.value = targetPage;
-      pageInput.max = currentPdfDoc.numPages;
-    }
-
-    await buildContinuousScrollLayout();
-
-    // 毫秒级无损复原断点滚动位置
-    if (savedState && (savedState.scrollTop || savedState.currentPage > 1)) {
-      const viewContainer = document.getElementById('pdf-view-container');
-      if (savedState.scrollTop && viewContainer) {
-        viewContainer.scrollTop = savedState.scrollTop;
-      } else {
-        scrollToPage(targetPage, false);
-      }
-    }
-    setTimeout(() => { isRestoringBreakpoint = false; }, 350);
-
-    // Phase 2: 续读断点与批注引导
-    if (savedState && savedState.currentPage > 1) {
-      showResumeReadingBanner(savedState.currentPage);
-    }
-
-    // 异步加载并解析 PDF 章节目录大纲
-    loadPdfOutline(currentPdfDoc);
-
-    updateStatus(`PDF 已成功载入，共 ${currentPdfDoc.numPages} 页（已恢复至上次阅读位置）`);
-  } catch (err) {
+    updateStatus(`正在载入 PDF: ${docTitle}`);
+    if (savedState?.drawerWidth) drawer.style.width = savedState.drawerWidth;
+    // Abort the HTTP transfer before starting a PDF.js worker. Terminating a
+    // worker while its URL request is pending can leave an unhandled rejection.
+    const response = await fetch(source, { signal: current.controller.signal });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const bytes = await response.arrayBuffer();
+    if (reader !== current) return;
+    current.loading = window.pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+    const doc = await current.loading.promise;
+    if (current !== reader) return;
+    currentPdfDoc = doc;
+    currentPdfPageNum = Math.min(doc.numPages, Math.max(1, savedState?.currentPage || 1));
+    zoomRatio = Math.min(3, Math.max(0.5, savedState?.zoomRatio || 1));
+    document.getElementById('pdf-page-count').textContent = doc.numPages;
+    const input = document.getElementById('pdf-page-input');
+    input.value = currentPdfPageNum;
+    input.max = doc.numPages;
+    await buildContinuousScrollLayout({
+      page: currentPdfPageNum, offset: savedState?.pageOffset,
+      legacyTop: savedState?.scrollTop, legacyScale: savedState?.userScale
+    });
+    if (current !== reader) return;
+    if (savedState?.currentPage > 1) showResumeReadingBanner(currentPdfPageNum);
+    loadPdfOutline(doc);
+    updateStatus(`PDF 已载入，共 ${doc.numPages} 页`);
+  } catch (error) {
+    if (current !== reader) return;
     isRestoringBreakpoint = false;
-    console.error("载入 PDF 失败:", err);
-    updateStatus(`载入 PDF 异常: ${err.message}`);
+    currentPdfDoc = null;
+    pdfPages?.dispose();
+    pdfPages = null;
+    document.getElementById('pdf-continuous-scroll').textContent =
+      `PDF 未能载入（${error.message}），请选择其他文献或重新上传。`;
+    updateStatus('PDF 未能载入');
   }
 }
 
@@ -1837,16 +1930,20 @@ async function loadPdfOutline(doc) {
 
   try {
     const rawOutline = await doc.getOutline();
+    if (doc !== currentPdfDoc || reader.manualOutline) return;
     if (!rawOutline || rawOutline.length === 0) {
       currentPdfOutline = [];
       renderFallbackOutline(doc.numPages);
       return;
     }
 
-    currentPdfOutline = await resolveOutlineDestinations(doc, rawOutline);
+    const resolved = await resolveOutlineDestinations(doc, rawOutline);
+    if (doc !== currentPdfDoc || reader.manualOutline) return;
+    currentPdfOutline = resolved;
     assignOutlineEndPages(currentPdfOutline, doc.numPages);
     renderOutlineTree(currentPdfOutline);
   } catch (err) {
+    if (doc !== currentPdfDoc || reader.manualOutline) return;
     console.warn("解析 PDF 目录大纲失败:", err);
     currentPdfOutline = [];
     renderFallbackOutline(doc.numPages);
@@ -2036,7 +2133,7 @@ function renderFallbackOutline(numPages) {
       dotHtml = `<span class="heat-dot ${dotColor}" title="认知掌握度 ${Math.round(health.score * 100)}% (共 ${health.count} 条批注)"></span>`;
     }
     return `
-      <button class="btn" style="padding: 3px 6px; font-size: 11px; justify-content: space-between; align-items: center;" onclick="window.jumpToOutlinePage(${p})">
+      <button class="btn" style="padding: 3px 6px; font-size: 11px; justify-content: space-between; align-items: center;" data-outline-page="${p}">
         <span>第 ${p} 页</span>
         ${dotHtml}
       </button>
@@ -2051,6 +2148,9 @@ function renderFallbackOutline(numPages) {
       </div>
     </div>
   `;
+  treeContainer.querySelectorAll('[data-outline-page]').forEach(button => {
+    button.addEventListener('click', () => jumpToOutlinePage(Number(button.dataset.outlinePage)));
+  });
 }
 
 // 扁平大纲层级树嵌套算法
@@ -2080,6 +2180,8 @@ function buildNestedOutline(flatItems) {
 
 // 服务端原生/AI大纲骨架请求
 async function requestAiOutline(aiFallback = false) {
+  const current = reader;
+  if (!current) return;
   const treeContainer = document.getElementById('pdf-outline-tree');
   if (!treeContainer) return;
   const docSelector = document.getElementById('doc-selector');
@@ -2096,12 +2198,15 @@ async function requestAiOutline(aiFallback = false) {
   }
   treeContainer.innerHTML = '<div style="color: #64748b; padding: 12px; text-align: center;">正在通过服务端解析大纲骨架...</div>';
   try {
+    current.manualOutline = true;
     const res = await fetch('/api/paper-outline', {
+      signal: current.controller.signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doc_name: docName, ai_fallback: aiFallback })
     });
     const data = await res.json();
+    if (reader !== current) return;
     if (data.ok && data.outline && data.outline.length > 0) {
       currentPdfOutline = buildNestedOutline(data.outline);
       renderOutlineTree(currentPdfOutline);
@@ -2111,7 +2216,8 @@ async function requestAiOutline(aiFallback = false) {
       if (currentPdfDoc) renderFallbackOutline(currentPdfDoc.numPages);
     }
   } catch (err) {
-    console.error('提取大纲失败:', err);
+    if (reader !== current) return;
+    console.warn('提取大纲失败:', err);
     updateStatus(`提取大纲失败: ${err.message}`);
   }
 }
@@ -2157,6 +2263,9 @@ function evidencePages(anchor) {
 
 // 打开“文献邻域探针研读”对话框
 async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
+  const request = ++inquiryRequest;
+  const selectedParentId = selectedNodeId;
+  const sourceWorkspace = workspace;
   const docSelector = document.getElementById('doc-selector');
   let docName = '';
   if (graph.activeDoc && (graph.activeDoc.name || graph.activeDoc.title)) {
@@ -2185,7 +2294,8 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
       })
     });
     const data = await res.json();
-    if (sessionId !== currentSessionId || docUrl !== graph.activeDoc?.url) return;
+    if (request !== inquiryRequest || sourceWorkspace !== workspace ||
+        sessionId !== currentSessionId || docUrl !== graph.activeDoc?.url) return;
     if (!data.ok) {
       throw new Error(data.error || '提取切片失败');
     }
@@ -2236,10 +2346,19 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
     textarea.value = `基于文献 ${pages} 原文，分析【${defaultTopic}】的论证过程和依据，并标注对应页码。`;
 
     inquiryParentNode = null;
-    if (selectedNodeId) {
-      const liveSelected = graph.nodes.find(n => n.id === selectedNodeId);
-      if (liveSelected) inquiryParentNode = liveSelected;
+    const select = document.getElementById('inquiry-parent-select');
+    select.replaceChildren(new Option('独立研读，仅使用本次文献片段', ''));
+    for (const node of graph.nodes) {
+      const title = node.title || node.question || node.kind || '节点';
+      select.add(new Option(`关联「${title}」 · ${node.id}`, node.id, false, node.id === selectedParentId));
     }
+    select.onchange = () => {
+      document.getElementById('inquiry-parent-hint').textContent = select.value
+        ? '将同时发送此节点及其上游内容。选择独立研读可取消关联。'
+        : '不会发送画布上其他节点的内容。';
+      document.getElementById('btn-submit-inquiry').textContent = select.value ? '创建关联问题' : '创建独立问题';
+    };
+    select.onchange();
 
     inquiryModal.style.display = 'flex';
     setTimeout(() => {
@@ -2248,6 +2367,7 @@ async function openNeighborhoodInquiry(targetPage, chapterTitle = null) {
 
     updateStatus(`已提取 ${pages} 原文`);
   } catch (err) {
+    if (request !== inquiryRequest || sourceWorkspace !== workspace || docUrl !== graph.activeDoc?.url) return;
     console.error('获取邻域切片失败:', err);
     alert(`获取文献邻域物理切片失败: ${err.message}`);
     updateStatus(`邻域切片提取失败: ${err.message}`);
@@ -2259,12 +2379,12 @@ window.openNeighborhoodInquiry = openNeighborhoodInquiry;
 window.jumpToNodeSourceAnchor = async function(nodeId, event) {
   if (event) event.stopPropagation();
   const node = graph.nodes.find(n => n.id === nodeId);
-  if (!node || !node.source_anchor) return;
-  const sa = node.source_anchor;
+  const sa = node?.source_anchor || node?.annotation_ref;
+  if (!sa) return;
 
   const docItem = materialsCatalog.find(m => m.name === sa.doc_name);
   if (!docItem) {
-    alert(sa.excerpt ? '未找到原文文件，可在问题详情中查看保存的文献片段。' : '未找到原文文件，请恢复该文件后重试。');
+    alert(sa.excerpt || node.excerpt ? '未找到原文文件，可在节点详情中查看保存的文献片段。' : '未找到原文文件，请恢复该文件后重试。');
     return;
   }
   const sourceWorkspace = workspace;
@@ -2303,220 +2423,63 @@ function jumpToOutlinePage(pageNum) {
 window.jumpToOutlinePage = jumpToOutlinePage;
 
 
-async function buildContinuousScrollLayout() {
+function pdfPosition() {
+  const view = document.getElementById('pdf-view-container');
+  if (!pdfPages?.slots.size || !view.clientWidth) return { page: currentPdfPageNum, offset: 0 };
+  const top = view.getBoundingClientRect().top;
+  const page = pdfPages.pageAt(top + 80);
+  const rect = pdfPages.slots.get(page).slot.getBoundingClientRect();
+  return { page, offset: rect.height ? (top - rect.top) / rect.height : 0 };
+}
+
+async function buildContinuousScrollLayout(position) {
   if (!currentPdfDoc) return;
-  const scrollContainer = document.getElementById('pdf-continuous-scroll');
-  const viewContainer = document.getElementById('pdf-view-container');
-  if (!scrollContainer || !viewContainer) return;
-
-  scrollContainer.innerHTML = '';
-  pdfSlotsMap.clear();
-
-  if (pdfPageObserver) pdfPageObserver.disconnect();
-  if (pdfVisibilityObserver) pdfVisibilityObserver.disconnect();
-
-  // 获取第 1 页以探知该文档的天然长宽比与基准尺寸
-  const page1 = await currentPdfDoc.getPage(1);
-  const unscaled = page1.getViewport({ scale: 1.0 });
-  const containerWidth = Math.max(380, viewContainer.clientWidth - 40);
-  const fitScale = containerWidth / unscaled.width;
-  const effectiveScale = currentPdfUserScale || fitScale;
-
-  const targetWidth = Math.round(unscaled.width * effectiveScale);
-  const targetHeight = Math.round(unscaled.height * effectiveScale);
-
-  const zoomLevel = document.getElementById('pdf-zoom-level');
-  if (zoomLevel) {
-    zoomLevel.innerText = currentPdfUserScale ? `${Math.round((effectiveScale / fitScale) * 100)}%` : '自适应';
-  }
-
-  // 构建全部页面的轻量占位插槽
-  const fragment = document.createDocumentFragment();
-  for (let p = 1; p <= currentPdfDoc.numPages; p++) {
-    const slot = document.createElement('div');
-    slot.className = 'pdf-page-slot';
-    slot.id = `pdf-slot-${p}`;
-    slot.dataset.page = p;
-    slot.style.width = `${targetWidth}px`;
-    slot.style.minHeight = `${targetHeight}px`;
-
-    slot.innerHTML = `
-      <div class="pdf-slot-placeholder" style="min-height: ${targetHeight}px;">
-        <span>第 ${p} 页 · 滚动至此秒级加载...</span>
-      </div>
-      <canvas class="pdf-canvas" style="display: none;"></canvas>
-      <div class="textLayer" style="display: none;"></div>
-      <div class="annotation-layer" data-page="${p}" style="display: none;"></div>
-    `;
-
-    fragment.appendChild(slot);
-    pdfSlotsMap.set(p, {
-      slot,
-      page: null,
-      rendered: false,
-      rendering: false,
-      scale: effectiveScale
-    });
-  }
-  scrollContainer.appendChild(fragment);
-
-  // 1. 视口预加载 Observer（前后提前预渲染 800px 范围内的页面）
-  pdfPageObserver = new IntersectionObserver((entries) => {
-    entries.forEach(entry => {
-      if (entry.isIntersecting) {
-        const pageNum = parseInt(entry.target.dataset.page, 10);
-        renderPageSlot(pageNum);
+  const container = document.getElementById('pdf-continuous-scroll');
+  const view = document.getElementById('pdf-view-container');
+  isRestoringBreakpoint = true;
+  pdfPages?.dispose();
+  const pages = new PdfPages(currentPdfDoc, view, container, renderAnnotationsForSlot);
+  pdfPages = pages;
+  try {
+    await pages.mount(zoomRatio, position.legacyScale);
+    if (pdfPages !== pages) return;
+    zoomRatio = pages.scale / pages.fitScale;
+    const level = document.getElementById('pdf-zoom-level');
+    level.textContent = zoomRatio === 1 ? '自适应' : `${Math.round(zoomRatio * 100)}%`;
+    if (view.clientWidth) {
+      const slot = pages.slots.get(position.page)?.slot;
+      if (position.offset == null && position.legacyTop) view.scrollTop = position.legacyTop;
+      else if (slot) {
+        const delta = slot.getBoundingClientRect().top - view.getBoundingClientRect().top;
+        view.scrollTop += delta + (position.offset ?? 0) * slot.offsetHeight;
       }
-    });
-  }, {
-    root: viewContainer,
-    rootMargin: '800px 0px 800px 0px'
-  });
-
-  // 2. 活跃页码追踪：当用户滚轮滑动时，实时无损检测视口正中偏上的页面
-  let scrollThrottleTimer = null;
-  viewContainer.onscroll = () => {
-    if (scrollThrottleTimer) return;
-    scrollThrottleTimer = requestAnimationFrame(() => {
-      scrollThrottleTimer = null;
-      updateCurrentPageOnScroll();
-    });
-  };
-
-  pdfSlotsMap.forEach((info) => {
-    pdfPageObserver.observe(info.slot);
-  });
-
-  // 优先加载首屏第 1 页
-  await renderPageSlot(1);
+      lastSavedPdfScrollTop = view.scrollTop;
+    }
+  } catch (error) {
+    if (pdfPages === pages) throw error;
+  } finally {
+    if (pdfPages === pages) isRestoringBreakpoint = false;
+  }
 }
 
 function updateCurrentPageOnScroll() {
-  if (isRestoringBreakpoint) return;
-  if (!currentPdfDoc || currentDocMode !== 'pdf') return;
-  const viewContainer = document.getElementById('pdf-view-container');
-  if (!viewContainer) return;
-
-  const containerRect = viewContainer.getBoundingClientRect();
-  const probeY = containerRect.top + 80;
-
-  // 1. 优先在当前页临近范围快速探测 (O(1) 毫秒级)
-  const startP = Math.max(1, currentPdfPageNum - 3);
-  const endP = Math.min(currentPdfDoc.numPages, currentPdfPageNum + 3);
-
-  let found = false;
-  for (let p = startP; p <= endP; p++) {
-    const slot = document.getElementById(`pdf-slot-${p}`);
-    if (!slot) continue;
-    const r = slot.getBoundingClientRect();
-    if (r.top <= probeY && r.bottom >= probeY) {
-      if (currentPdfPageNum !== p) {
-        currentPdfPageNum = p;
-        const pageInput = document.getElementById('pdf-page-input');
-        if (pageInput && document.activeElement !== pageInput) {
-          pageInput.value = p;
-        }
-      }
-      found = true;
-      break;
-    }
-  }
-
-  // 2. 若发生大跨度跳跃，再全局查找
-  if (!found) {
-    for (let p = 1; p <= currentPdfDoc.numPages; p++) {
-      const slot = document.getElementById(`pdf-slot-${p}`);
-      if (!slot) continue;
-      const r = slot.getBoundingClientRect();
-      if (r.top <= probeY && r.bottom >= probeY) {
-        if (currentPdfPageNum !== p) {
-          currentPdfPageNum = p;
-          const pageInput = document.getElementById('pdf-page-input');
-          if (pageInput && document.activeElement !== pageInput) {
-            pageInput.value = p;
-          }
-        }
-        break;
-      }
-    }
-  }
-}
-
-async function renderPageSlot(pageNum) {
-  const item = pdfSlotsMap.get(pageNum);
-  if (!item || item.rendered || item.rendering || !currentPdfDoc) return;
-  item.rendering = true;
-
-  try {
-    const page = await currentPdfDoc.getPage(pageNum);
-    item.page = page;
-
-    const slot = item.slot;
-    const canvas = slot.querySelector('.pdf-canvas');
-    const textLayer = slot.querySelector('.textLayer');
-    const placeholder = slot.querySelector('.pdf-slot-placeholder');
-    const context = canvas.getContext('2d');
-
-    const outputScale = window.devicePixelRatio || 1;
-    const viewport = page.getViewport({ scale: item.scale });
-
-    canvas.width = Math.floor(viewport.width * outputScale);
-    canvas.height = Math.floor(viewport.height * outputScale);
-    canvas.style.width = Math.floor(viewport.width) + 'px';
-    canvas.style.height = Math.floor(viewport.height) + 'px';
-
-    slot.style.width = canvas.style.width;
-    slot.style.minHeight = canvas.style.height;
-
-    const transform = outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null;
-    await page.render({ canvasContext: context, transform, viewport }).promise;
-
-    if (textLayer) {
-      textLayer.innerHTML = '';
-      textLayer.style.width = canvas.style.width;
-      textLayer.style.height = canvas.style.height;
-      textLayer.style.setProperty('--scale-factor', viewport.scale);
-      const textContent = await page.getTextContent();
-      if (window.pdfjsLib && window.pdfjsLib.renderTextLayer) {
-        window.pdfjsLib.renderTextLayer({
-          textContentSource: textContent,
-          container: textLayer,
-          viewport: viewport
-        });
-      }
-    }
-
-    if (placeholder) placeholder.style.display = 'none';
-    canvas.style.display = 'block';
-    if (textLayer) textLayer.style.display = 'block';
-    const annLayer = slot.querySelector('.annotation-layer');
-    if (annLayer) {
-      annLayer.style.display = 'block';
-      renderAnnotationsForSlot(slot, pageNum);
-    }
-
-    item.rendered = true;
-  } catch (err) {
-    console.error(`渲染第 ${pageNum} 页异常:`, err);
-  } finally {
-    item.rendering = false;
-  }
+  if (isRestoringBreakpoint || !pdfPages?.slots.size) return;
+  if (!pdfPages.scroller.clientWidth) return;
+  currentPdfPageNum = pdfPosition().page;
+  const input = document.getElementById('pdf-page-input');
+  if (document.activeElement !== input) input.value = currentPdfPageNum;
 }
 
 function scrollToPage(num, smooth = true) {
-  if (!currentPdfDoc) return;
-  let target = parseInt(num, 10);
-  if (isNaN(target) || target < 1) target = 1;
-  if (target > currentPdfDoc.numPages) target = currentPdfDoc.numPages;
-
+  if (!currentPdfDoc || !pdfPages) return;
+  const target = Math.max(1, Math.min(currentPdfDoc.numPages, parseInt(num, 10) || 1));
   currentPdfPageNum = target;
-  const pageInput = document.getElementById('pdf-page-input');
-  if (pageInput) pageInput.value = target;
-
-  const slot = document.getElementById(`pdf-slot-${target}`);
+  document.getElementById('pdf-page-input').value = target;
+  const slot = pdfPages.slots.get(target)?.slot;
   if (slot) {
-    slot.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
-    renderPageSlot(target);
+    const view = pdfPages.scroller;
+    const top = view.scrollTop + slot.getBoundingClientRect().top - view.getBoundingClientRect().top;
+    view.scrollTo({ top, behavior: smooth ? 'smooth' : 'instant' });
   }
 }
 
@@ -2550,21 +2513,37 @@ function setupPdfControls() {
     };
   }
 
-  if (zoomIn) {
-    zoomIn.onclick = () => {
-      const base = currentPdfUserScale || 1.0;
-      currentPdfUserScale = Math.min(base * 1.15, 2.6);
-      buildContinuousScrollLayout().then(() => scrollToPage(currentPdfPageNum, false));
-    };
-  }
+  const view = document.getElementById('pdf-view-container');
+  let scrollFrame;
+  view.addEventListener('scroll', () => {
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = null;
+      updateCurrentPageOnScroll();
+    });
+  }, { passive: true });
 
-  if (zoomOut) {
-    zoomOut.onclick = () => {
-      const base = currentPdfUserScale || 1.0;
-      currentPdfUserScale = Math.max(base / 1.15, 0.45);
-      buildContinuousScrollLayout().then(() => scrollToPage(currentPdfPageNum, false));
+  async function resizePdf(factor = 1) {
+    if (!pdfPages?.slots.size || !view.clientWidth) return;
+    const current = reader;
+    const position = pdfPages.width ? pdfPosition() : {
+      page: currentPdfPageNum, offset: graph.activeDoc?.pageOffset, legacyTop: graph.activeDoc?.scrollTop
     };
+    zoomRatio = Math.max(0.5, Math.min(3, zoomRatio * factor));
+    try {
+      await buildContinuousScrollLayout(position);
+      if (current === reader) rememberReadingPosition();
+    } catch (error) {
+      updateStatus(`调整 PDF 失败: ${error.message}`);
+    }
   }
+  zoomIn.onclick = () => resizePdf(1.15);
+  zoomOut.onclick = () => resizePdf(1 / 1.15);
+  new ResizeObserver(() => {
+    clearTimeout(resizePdfTimer);
+    if (!pdfPages || !view.clientWidth || Math.abs(view.clientWidth - pdfPages.width) < 2) return;
+    resizePdfTimer = setTimeout(() => resizePdf(), 150);
+  }).observe(view);
 
   // 章节目录面板展开与收起
   const btnToggleOutline = document.getElementById('btn-toggle-outline');
@@ -2606,20 +2585,8 @@ function setupDrawerResizer() {
   }
 
   function setDrawerWidth(widthCss, key) {
-    const viewContainer = document.getElementById('pdf-view-container');
-    const prevRatio = viewContainer && (viewContainer.scrollHeight > viewContainer.clientHeight)
-      ? viewContainer.scrollTop / (viewContainer.scrollHeight - viewContainer.clientHeight)
-      : 0;
-
     drawer.style.width = widthCss;
     updateSizeButtons(key);
-
-    // 零跳变平滑调宽：基于相对滚动比率就地恢复，严禁暴力重构/清空 DOM
-    setTimeout(() => {
-      if (currentDocMode === 'pdf' && currentPdfDoc && viewContainer) {
-        viewContainer.scrollTop = prevRatio * (viewContainer.scrollHeight - viewContainer.clientHeight);
-      }
-    }, 200);
   }
 
   if (btnCompact) btnCompact.onclick = () => setDrawerWidth('420px', 'compact');
@@ -2761,8 +2728,8 @@ function renderAnnotationsForPage(pageNum) {
 
 // 刷新当前所有已渲染页面的批注
 function renderAllVisibleAnnotations() {
-  if (!pdfSlotsMap) return;
-  pdfSlotsMap.forEach((item, pageNum) => {
+  if (!pdfPages) return;
+  pdfPages.slots.forEach((item, pageNum) => {
     if (item.rendered && item.slot) {
       renderAnnotationsForSlot(item.slot, pageNum);
     }
@@ -2877,7 +2844,7 @@ function renderAnnotationsSidebar() {
     const meta = ANNOTATION_STATUS_META[ann.status] || ANNOTATION_STATUS_META.confused;
     const timeStr = ann.createdAt ? new Date(ann.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     return `
-      <div class="ann-card-item ann-border-${ann.status || 'confused'}" data-ann-id="${ann.id}" data-page="${ann.page}">
+      <div class="ann-card-item ann-border-${escapeHtml(ann.status || 'confused')}" data-ann-id="${escapeHtml(ann.id)}" data-page="${ann.page}">
         <div class="ann-card-header">
           <span class="ann-card-status-chip" style="color: ${meta.color};">
             <span>${meta.icon}</span>
@@ -2890,8 +2857,8 @@ function renderAnnotationsSidebar() {
         <div class="ann-card-footer">
           <span class="ann-card-time">${timeStr}</span>
           <div class="ann-card-actions">
-            <button class="ann-card-btn btn-card-canvas" title="推入图谱生成节点" data-id="${ann.id}">📌 入图</button>
-            <button class="ann-card-btn btn-card-delete" title="删除批注" data-id="${ann.id}">🗑️</button>
+            <button class="ann-card-btn btn-card-canvas" title="推入图谱生成节点" data-id="${escapeHtml(ann.id)}">📌 入图</button>
+            <button class="ann-card-btn btn-card-delete" title="删除批注" data-id="${escapeHtml(ann.id)}">🗑️</button>
           </div>
         </div>
       </div>
@@ -2906,12 +2873,12 @@ function renderAnnotationsSidebar() {
       const page = parseInt(card.dataset.page, 10);
       scrollToPage(page, true);
       setTimeout(() => {
-        const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${annId}"]`);
+        const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${CSS.escape(annId)}"]`);
         if (mark) {
           mark.classList.add('flash-highlight');
           setTimeout(() => mark.classList.remove('flash-highlight'), 1600);
         }
-        const badge = document.querySelector(`.pdf-ann-badge[data-ann-id="${annId}"]`);
+        const badge = document.querySelector(`.pdf-ann-badge[data-ann-id="${CSS.escape(annId)}"]`);
         if (badge) {
           badge.classList.add('flash-highlight');
           setTimeout(() => badge.classList.remove('flash-highlight'), 1600);
@@ -3029,7 +2996,7 @@ function jumpToNextAnnotation() {
   if (currentDocMode === 'pdf') {
     scrollToPage(targetAnn.page, true);
     setTimeout(() => {
-      const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${targetAnn.id}"]`);
+      const mark = document.querySelector(`.pdf-ann-highlight[data-ann-id="${CSS.escape(targetAnn.id)}"]`);
       if (mark) {
         mark.classList.add('flash-highlight');
         setTimeout(() => mark.classList.remove('flash-highlight'), 1600);
@@ -3049,6 +3016,10 @@ function pushAnnotationToCanvas(ann) {
   const meta = ANNOTATION_STATUS_META[ann.status] || ANNOTATION_STATUS_META.confused;
   const rawTitle = ann.note ? ann.note.slice(0, 18) : (ann.text ? ann.text.slice(0, 18) : '文献批注');
   const title = `[${meta.icon} ${meta.label}] ${rawTitle}`;
+  // Preserve the quote separately from the user's interpretation. Only attach
+  // a document jump when the annotation itself identifies a known document.
+  const doc = ann.docUrl && materialsCatalog.find(item => item.url === ann.docUrl);
+  const page = ann.page || 1;
 
   const newX = 320 + (Math.random() * 80 - 40);
   const newY = 220 + (Math.random() * 80 - 40);
@@ -3058,10 +3029,12 @@ function pushAnnotationToCanvas(ann) {
     kind: kind,
     title: title,
     excerpt: ann.text || '',
-    question: isQuestion ? (ann.note || ann.text) : '',
+    annotation_note: ann.note || '',
+    annotation_ref: { id: ann.id, doc_name: doc?.name || '', target_page: page },
+    question: isQuestion ? (ann.note?.trim() || '请解释这段原文的含义和依据。') : '',
     response: '',
     status: 'idle',
-    citation: `${ann.docTitle || currentDocTitle} (P.${ann.page || 1})`,
+    citation: `${doc?.name || ann.docTitle || '未记录文献名'} (P.${page})`,
     x: newX,
     y: newY
   };
@@ -3341,7 +3314,7 @@ function createAnnotationFromPending(status = 'confused', openBubble = false) {
   updateStatus(`[${meta.icon} ${meta.label}] 已为第 ${p.pageNum} 页添加学习批注`);
 
   if (openBubble) {
-    const badge = p.slot.querySelector(`.pdf-ann-badge[data-ann-id="${newAnn.id}"]`);
+    const badge = p.slot.querySelector(`.pdf-ann-badge[data-ann-id="${CSS.escape(newAnn.id)}"]`);
     openNoteBubble(newAnn, badge || p.slot);
   }
 
@@ -3488,6 +3461,7 @@ window.extractSelectedToCanvas = () => {
   window.getSelection()?.removeAllRanges();
   updateStatus(`事实素材已成功引入画布: ${citation}`);
 };
+document.getElementById('btn-extract-selection').addEventListener('click', window.extractSelectedToCanvas);
 
 // 整篇文档或当前页一键存为实证节点
 window.importEntireDocumentAsMaterial = async () => {
@@ -3496,10 +3470,14 @@ window.importEntireDocumentAsMaterial = async () => {
 
   if (currentDocMode === 'pdf') {
     if (!currentPdfDoc) return;
-    const page = await currentPdfDoc.getPage(currentPdfPageNum);
+    const current = reader;
+    const pageNum = currentPdfPageNum;
+    const page = await currentPdfDoc.getPage(pageNum);
+    if (current !== reader) return;
     const textContent = await page.getTextContent();
+    if (current !== reader) return;
     content = textContent.items.map(item => item.str).join(' ');
-    title = `${currentDocTitle} (第 ${currentPdfPageNum} 页)`;
+    title = `${currentDocTitle} (第 ${pageNum} 页)`;
   } else {
     const container = document.getElementById('paper-content');
     content = container?.innerText?.trim() || '';
@@ -3566,6 +3544,10 @@ function setupPdfSnipper() {
     }
   }
 
+  cancelSnip = () => {
+    isDrawing = false;
+    toggleSnip(false);
+  };
   btnSnip.onclick = () => toggleSnip(!isSnipActive);
 
   snipOverlay.onmousedown = (e) => {
@@ -3621,7 +3603,7 @@ function setupPdfSnipper() {
     let targetSlot = null;
     let targetPageNum = currentPdfPageNum;
 
-    for (const [p, item] of pdfSlotsMap.entries()) {
+    for (const [p, item] of pdfPages?.slots.entries() || []) {
       const top = item.slot.offsetTop;
       const bottom = top + item.slot.offsetHeight;
       if (centerY >= top && centerY <= bottom) {
@@ -3866,6 +3848,7 @@ function openSidebar() {
   if (sidebar) sidebar.classList.add('open');
   if (backdrop) backdrop.style.display = 'block';
   renderSessionsList();
+  loadSessionsListOnly();
 }
 
 function closeSidebar() {
@@ -3880,6 +3863,7 @@ async function sessionAction(action, payload) {
   switching = true;
   document.body.inert = true;
   try {
+    if (breakpointSaveTimer) rememberReadingPosition();
     if (!await saveGraph(false)) return;
     const result = await requestJson(`/api/sessions/${action}`, {
       method: 'POST',
@@ -3997,7 +3981,7 @@ function setupEventListeners() {
           world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
         } else if (draggingNodeId && isActuallyDragging) {
           const node = graph.nodes.find(n => n.id === draggingNodeId);
-          const nodeEl = document.querySelector(`.node[data-id="${draggingNodeId}"]`);
+          const nodeEl = nodeElements.get(draggingNodeId);
           if (node && nodeEl) {
             nodeEl.style.left = `${node.x}px`;
             nodeEl.style.top = `${node.y}px`;
@@ -4692,7 +4676,9 @@ function setupEventListeners() {
     
     if (titleEl) {
       if (diagData.error_type === 'connection_refused') {
-        titleEl.innerText = '🔧 反代或本地服务连接被拒绝 (10061)';
+        titleEl.innerText = '模型服务拒绝连接';
+      } else if (diagData.error_type === 'network_error') {
+        titleEl.innerText = '网络连接异常';
       } else if (diagData.error_type === 'auth_failed') {
         titleEl.innerText = '🔑 API Key 认证失败 (401)';
       } else if (diagData.error_type === 'model_not_found') {
@@ -4743,9 +4729,9 @@ function setupEventListeners() {
   if (btnCloseDiag) btnCloseDiag.onclick = window.closeEngineDiagnosticModal;
   if (btnDiagClose) btnDiagClose.onclick = window.closeEngineDiagnosticModal;
   if (btnDiagOpenConfig) {
-    btnDiagOpenConfig.onclick = () => {
+    btnDiagOpenConfig.onclick = async () => {
       window.closeEngineDiagnosticModal();
-      openSettingsHandler();
+      if (!await openSettingsHandler()) return;
       setTimeout(() => {
         const baseInput = document.getElementById('cfg-api-base');
         if (baseInput) {
@@ -4756,9 +4742,9 @@ function setupEventListeners() {
     };
   }
   if (btnDiagQuickSilicon) {
-    btnDiagQuickSilicon.onclick = () => {
+    btnDiagQuickSilicon.onclick = async () => {
       window.closeEngineDiagnosticModal();
-      openSettingsHandler();
+      if (!await openSettingsHandler()) return;
       const sBtn = document.querySelector('.btn-preset-provider[data-provider="siliconflow"]');
       if (sBtn) sBtn.click();
     };
@@ -4835,6 +4821,7 @@ function setupEventListeners() {
   const tempVal = document.getElementById('cfg-temp-value');
   if (tempSlider && tempVal) {
     tempSlider.oninput = () => {
+      tempSlider.value = Number(tempSlider.value).toFixed(2);
       tempVal.innerText = tempSlider.value;
       updateTempSemanticHint(tempSlider.value);
     };
@@ -4943,8 +4930,16 @@ function setupEventListeners() {
   }
 
   // 打开设置弹窗
-  const openSettingsHandler = () => {
-    const apiBase = currentConfig.api_base || 'http://127.0.0.1:8045/v1';
+  let loadingSettings = false;
+  const openSettingsHandler = async () => {
+    // Don't let a failed initial read or an outdated tab overwrite saved settings
+    // with hard-coded defaults. Re-open after a temporary outage to retry.
+    if (loadingSettings || btnSaveSettings.disabled) return false;
+    loadingSettings = true;
+    const loaded = await loadConfig(true);
+    loadingSettings = false;
+    if (!loaded) return false;
+    const apiBase = currentConfig.api_base;
     document.getElementById('cfg-api-base').value = apiBase;
 
     const matchedPKey = matchingProvider(apiBase);
@@ -4967,6 +4962,7 @@ function setupEventListeners() {
 
     updatePresetButtonsState(apiBase);
     settingsModal.style.display = 'flex';
+    return true;
   };
 
   const btnOpenSettings = document.getElementById('btn-open-settings');
@@ -5186,11 +5182,11 @@ function showPortInPopover(targetId, clientX, clientY) {
       const srcNode = graph.nodes.find(n => n.id === ed.source);
       const srcTitle = srcNode ? (srcNode.title || srcNode.id) : ed.source;
       itemsHtml += `
-        <div class="port-in-popover-item" data-edge-id="${ed.id}">
+        <div class="port-in-popover-item" data-edge-id="${escapeHtml(ed.id)}">
           <span style="font-size: 11.5px; color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px;" title="${escapeHtml(srcTitle)}">
             ${escapeHtml(srcTitle)}
           </span>
-          <button class="btn-cut" data-edge-id="${ed.id}">剪断</button>
+          <button class="btn-cut" data-edge-id="${escapeHtml(ed.id)}">剪断</button>
         </div>
       `;
     });
@@ -5555,7 +5551,7 @@ function openCardFullscreen(node) {
   if (node.kind === 'material') {
     bodyEl.innerHTML = `
       <blockquote style="font-size: 15px; line-height: 1.8; color: #a7f3d0; border-left: 4px solid #34d399; padding-left: 14px; background: rgba(16, 185, 129, 0.08); border-radius: 0 8px 8px 0;">
-        ${renderMarkdown(node.excerpt || node.content || '')}
+        ${renderMarkdown(node.excerpt ?? node.content ?? '')}
       </blockquote>
       ${node.citation ? `<div class="citation-chip" style="margin-top: 16px; font-size: 12.5px; padding: 4px 12px;">证据出处: ${escapeHtml(node.citation)}</div>` : ''}
     `;
@@ -5564,7 +5560,7 @@ function openCardFullscreen(node) {
       <div class="code-block-wrapper" style="margin-top: 0;">
         <div class="code-block-header">
           <span class="code-lang-tag">${escapeHtml((node.language || 'c').toUpperCase())}</span>
-          <button class="code-copy-btn" onclick="copySnippetText('${node.id}', event)">复制代码片段</button>
+          <button class="code-copy-btn" type="button" data-copy-snippet>复制代码片段</button>
         </div>
         <pre class="code-pre" style="max-height: 480px; font-size: 13px;">${highlightCode(node.code || node.content || '', node.language || 'c')}</pre>
       </div>
@@ -5621,6 +5617,10 @@ function openCardFullscreen(node) {
       </div>
     `;
   }
+
+  bodyEl.querySelector('[data-copy-snippet]')?.addEventListener('click', event => {
+    window.copySnippetText(node.id, event);
+  });
 
   // 拓扑因果关系追踪
   const incomingEdges = graph.edges.filter(e => e.target === node.id);
@@ -5880,7 +5880,7 @@ window.toggleCodeWrap = function(btn, nodeId, event) {
   const node = graph.nodes.find(n => n.id === nodeId);
   if (!node) return;
   node.isWrap = !node.isWrap;
-  const card = document.querySelector(`.node[data-id="${nodeId}"]`);
+  const card = nodeElements.get(nodeId);
   if (card) {
     const pre = card.querySelector('.code-pre');
     if (pre) {
@@ -5900,7 +5900,7 @@ window.toggleDisasmWrap = function(btn, nodeId, event) {
   const node = graph.nodes.find(n => n.id === nodeId);
   if (!node) return;
   node.isDisasmWrap = !node.isDisasmWrap;
-  const card = document.querySelector(`.node[data-id="${nodeId}"]`);
+  const card = nodeElements.get(nodeId);
   if (card) {
     const disasmBox = card.querySelector('.disasm-box');
     if (disasmBox) {
@@ -5919,7 +5919,7 @@ window.toggleNodeWidth = function(nodeId, event) {
   if (event) event.stopPropagation();
   const node = graph.nodes.find(n => n.id === nodeId);
   if (!node) return;
-  const card = document.querySelector(`.node[data-id="${nodeId}"]`);
+  const card = nodeElements.get(nodeId);
   if (!card) return;
 
   const defaultWidth = (node.kind === 'source_code' || node.kind === 'hardware_probe') ? 440 : 360;
